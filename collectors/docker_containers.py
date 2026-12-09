@@ -1,0 +1,199 @@
+"""Docker containers: state, health, restarts, exit / OOM, CPU, memory, network.
+
+Every minute, read-only, through the local Docker Engine API (/var/run/docker.sock; the
+collectors run as root). Only GET requests: list, inspect, one stats sample per running
+container. No Docker socket = nothing is reported (the server has no Docker).
+
+Grouping labels (no other container label is read: Traefik / Coolify labels can carry
+secrets such as basic-auth hashes):
+  group    Coolify project, else the docker compose project
+  service  Coolify service / application name, else the compose service, else the container name
+  source   coolify | compose | "" (plain docker run)
+
+Metrics (label container = container name):
+  huluwa_docker_up                                  1 the API answered, 0 socket there but no answer
+  huluwa_container_info{container, id, image, group, service, source, env, restart_policy}
+  huluwa_container_state{container, state}          running | exited | restarting | paused | created | dead
+  huluwa_container_health{container, health}        healthy | unhealthy | starting (only with a HEALTHCHECK)
+  huluwa_container_restarts_total{container}        Docker's restart count for this container
+  huluwa_container_exit_code{container}             last exit code (stopped containers)
+  huluwa_container_oom_killed{container}            1 if the last stop was the kernel's OOM killer
+  huluwa_container_started_timestamp_seconds / huluwa_container_finished_timestamp_seconds
+  huluwa_container_cpu_seconds_total{container}     running containers
+  huluwa_container_cpu_limit_cores{container}       only when limited
+  huluwa_container_memory_bytes{container}          working set (usage minus inactive file cache)
+  huluwa_container_memory_limit_bytes{container}    only when limited
+  huluwa_container_network_receive_bytes_total / _transmit_bytes_total{container}
+
+Stopped containers are reported for 7 days after they stopped (old leftovers are not).
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
+
+SOCKET = "/var/run/docker.sock"
+MAX_CONTAINERS = 300
+KEEP_STOPPED_S = 7 * 86400
+WORKERS = 8
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._path)
+        self.sock = s
+
+
+def socket_api(path: str, timeout: float = 10.0):
+    """GET one Docker API path over the unix socket; parsed JSON."""
+    def get(url: str):
+        conn = _UnixHTTPConnection(path, timeout)
+        try:
+            conn.request("GET", url, headers={"Host": "docker"})
+            r = conn.getresponse()
+            body = r.read()
+            if r.status != 200:
+                raise RuntimeError("docker api %s: %d %s" % (url, r.status, body[:200]))
+            return json.loads(body)
+        finally:
+            conn.close()
+    return get
+
+
+_TS = re.compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$")
+
+
+def parse_time(s) -> float:
+    """Docker's RFC 3339 nanosecond timestamps -> unix seconds; 0 for unset ("0001-01-01...")."""
+    m = _TS.match(str(s or ""))
+    if not m or m.group(1) == "0001":
+        return 0.0
+    import calendar
+    y, mo, d, h, mi, se = (int(m.group(i)) for i in range(1, 7))
+    t = calendar.timegm((y, mo, d, h, mi, se, 0, 0, 0)) + float("0." + (m.group(7) or "0"))
+    tz = m.group(8)
+    if tz != "Z":
+        sign = 1 if tz[0] == "+" else -1
+        t -= sign * (int(tz[1:3]) * 3600 + int(tz[4:6]) * 60)
+    return t
+
+
+def grouping(name: str, labels: dict) -> dict:
+    labels = labels or {}
+    coolify = str(labels.get("coolify.managed", "")).lower() == "true"
+    compose_project = labels.get("com.docker.compose.project", "")
+    compose_service = labels.get("com.docker.compose.service", "")
+    group = (labels.get("coolify.projectName") if coolify else "") or compose_project
+    service = ((labels.get("coolify.serviceName") or labels.get("coolify.service.subName") or labels.get("coolify.name")) if coolify else "") \
+        or compose_service or name
+    return {
+        "group": group or "",
+        "service": service or name,
+        "source": "coolify" if coolify else "compose" if compose_project else "",
+        "env": (labels.get("coolify.environmentName") if coolify else "") or "",
+    }
+
+
+def memory_working_set(ms: dict):
+    usage = ms.get("usage")
+    if usage is None:
+        return None
+    st = ms.get("stats") or {}
+    inactive = st.get("inactive_file", st.get("total_inactive_file", 0)) or 0
+    return max(0, usage - inactive)
+
+
+def collect(cfg: dict, metrics, state: dict, api=None, now: float | None = None) -> None:
+    now = now or time.time()
+    if api is None:
+        path = cfg.get("socket") or SOCKET
+        if not os.path.exists(path):
+            return  # no Docker on this server
+        api = socket_api(path)
+    try:
+        listed = api("/containers/json?all=1")
+    except Exception:  # noqa: BLE001 - daemon down / socket broken: report it, nothing else
+        metrics.add("huluwa_docker_up", 0, "1 if the local Docker API answered.")
+        return
+    metrics.add("huluwa_docker_up", 1, "1 if the local Docker API answered.")
+
+    def inspect(c):
+        try:
+            return api("/containers/%s/json" % quote(c["Id"]))
+        except Exception:  # noqa: BLE001 - removed meanwhile
+            return None
+
+    def stats(cid):
+        try:
+            return api("/containers/%s/stats?stream=false&one-shot=true" % quote(cid))
+        except Exception:  # noqa: BLE001
+            return None
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        details = [d for d in pool.map(inspect, listed[: MAX_CONTAINERS * 2]) if d]
+        keep = []
+        for d in details:
+            st = d.get("State") or {}
+            finished = parse_time(st.get("FinishedAt"))
+            if st.get("Status") in ("exited", "dead", "created") and finished and now - finished > KEEP_STOPPED_S:
+                continue
+            keep.append(d)
+        keep = keep[:MAX_CONTAINERS]
+        running = [d for d in keep if (d.get("State") or {}).get("Status") == "running"]
+        samples = dict(zip([d["Id"] for d in running], pool.map(stats, [d["Id"] for d in running])))
+
+    for d in sorted(keep, key=lambda x: x.get("Name", "")):
+        name = (d.get("Name") or d["Id"][:12]).lstrip("/")
+        cfg_ = d.get("Config") or {}
+        host = d.get("HostConfig") or {}
+        st = d.get("State") or {}
+        g = grouping(name, cfg_.get("Labels"))
+        c = {"container": name}
+        metrics.add("huluwa_container_info", 1, "Docker container; group / service from Coolify or docker compose labels.",
+                    container=name, id=d["Id"][:12], image=cfg_.get("Image", ""),
+                    restart_policy=(host.get("RestartPolicy") or {}).get("Name", "") or "no", **g)
+        status = st.get("Status", "unknown")
+        metrics.add("huluwa_container_state", 1, "Container state.", state=status, **c)
+        health = (st.get("Health") or {}).get("Status")
+        if health:
+            metrics.add("huluwa_container_health", 1, "Container HEALTHCHECK result.", health=health, **c)
+        metrics.add("huluwa_container_restarts_total", d.get("RestartCount", 0), "Restarts Docker made of this container.", "counter", **c)
+        metrics.add("huluwa_container_oom_killed", 1 if st.get("OOMKilled") else 0, "1 if the container was last stopped by the OOM killer.", **c)
+        started, finished = parse_time(st.get("StartedAt")), parse_time(st.get("FinishedAt"))
+        if started:
+            metrics.add("huluwa_container_started_timestamp_seconds", started, "Last start of the container.", **c)
+        if status != "running":
+            metrics.add("huluwa_container_exit_code", st.get("ExitCode", 0), "Exit code of the last run.", **c)
+            if finished:
+                metrics.add("huluwa_container_finished_timestamp_seconds", finished, "Last stop of the container.", **c)
+        if host.get("NanoCpus"):
+            metrics.add("huluwa_container_cpu_limit_cores", host["NanoCpus"] / 1e9, "CPU limit (cores).", **c)
+        if host.get("Memory"):
+            metrics.add("huluwa_container_memory_limit_bytes", host["Memory"], "Memory limit.", **c)
+
+        s = samples.get(d["Id"])
+        if not s:
+            continue
+        cpu = ((s.get("cpu_stats") or {}).get("cpu_usage") or {}).get("total_usage")
+        if cpu is not None:
+            metrics.add("huluwa_container_cpu_seconds_total", cpu / 1e9, "CPU time used.", "counter", **c)
+        mem = memory_working_set(s.get("memory_stats") or {})
+        if mem is not None:
+            metrics.add("huluwa_container_memory_bytes", mem, "Memory in use (working set, without inactive file cache).", **c)
+        nets = s.get("networks") or {}
+        if nets:
+            metrics.add("huluwa_container_network_receive_bytes_total", sum(n.get("rx_bytes", 0) for n in nets.values()), "Bytes received.", "counter", **c)
+            metrics.add("huluwa_container_network_transmit_bytes_total", sum(n.get("tx_bytes", 0) for n in nets.values()), "Bytes sent.", "counter", **c)

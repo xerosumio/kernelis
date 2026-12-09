@@ -1,0 +1,138 @@
+[
+ {
+  "in": "password=hunter2 user=bob",
+  "out": "password=*** user=bob"
+ },
+ {
+  "in": "db_password=s3cret; host=db",
+  "out": "db_password=***; host=db"
+ },
+ {
+  "in": "{\"client_secret\":\"abc123\",\"name\":\"x\"}",
+  "out": "{\"client_secret\":***,\"name\":\"x\"}"
+ },
+ {
+  "in": "{\\\"password\\\":\\\"p@ss\\\"}",
+  "out": "{\\\"password\\\":***}"
+ },
+ {
+  "in": "x-api-key: AbCdEf123456",
+  "out": "x-api-key: ***"
+ },
+ {
+  "in": "secret_key=wJalrXUtnFEMI/K7MDENG",
+  "out": "secret_key=***"
+ },
+ {
+  "in": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghij",
+  "out": "Authorization: *** ***"
+ },
+ {
+  "in": "connect postgres://app:Sup3rS3cret@db.internal:5432/main failed",
+  "out": "connect postgres://app:***@db.internal:5432/main failed"
+ },
+ {
+  "in": "key AKIAIOSFODNN7EXAMPLE used",
+  "out": "key <aws key> used"
+ },
+ {
+  "in": "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY----- rest",
+  "out": "<private key> rest"
+ },
+ {
+  "in": "mnemonic: abandon ability able about above absent absorb abstract absurd abuse access accident",
+  "out": "mnemonic: ***"
+ },
+ {
+  "in": "restored from legal winner thank year wave sausage worth useful legal winner thank yellow ok",
+  "out": "restored from <mnemonic> ok"
+ },
+ {
+  "in": "Secret seed:       0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+  "out": "Secret seed:       ***"
+ },
+ {
+  "in": "Secret phrase: zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+  "out": "Secret phrase: ***"
+ },
+ {
+  "in": "loaded private key 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+  "out": "loaded private key <private key>"
+ },
+ {
+  "in": "imported block 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318 with 12 txs",
+  "out": "imported block 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318 with 12 txs"
+ },
+ {
+  "in": "tx hash 4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318 finalized",
+  "out": "tx hash 4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318 finalized"
+ },
+ {
+  "in": "wif 5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ done",
+  "out": "wif <private key> done"
+ },
+ {
+  "in": "wif KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617 done",
+  "out": "wif <private key> done"
+ },
+ {
+  "in": "address 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY ok",
+  "out": "address 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY ok"
+ },
+ {
+  "in": "peer 12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp connected",
+  "out": "peer 12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp connected"
+ },
+ {
+  "in": "token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa leaked",
+  "out": "token <token> leaked"
+ },
+ {
+  "in": "slack xoxb-1234567890-abcdefghij ok",
+  "out": "slack <token> ok"
+ },
+ {
+  "in": "google AIzaBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB ok",
+  "out": "google <token> ok"
+ },
+ {
+  "in": "anthropic sk-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ok",
+  "out": "anthropic <token> ok"
+ },
+ {
+  "in": "POST https://chat.googleapis.com/v1/spaces/AAA/messages?key=AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI&token=abcDEF123 failed",
+  "out": "POST https://chat.googleapis.com/v1/spaces/AAA/messages?key=***&token=*** failed"
+ },
+ {
+  "in": "s3 https://b.s3.amazonaws.com/o?X-Amz-Credential=AKIA%2F2024&X-Amz-Signature=deadbeef&x=1",
+  "out": "s3 https://b.s3.amazonaws.com/o?X-Amz-Credential=***&X-Amz-Signature=***&x=1"
+ },
+ {
+  "in": "card 4111 1111 1111 1111 declined",
+  "out": "card <card> declined"
+ },
+ {
+  "in": "card 4111-1111-1111-1112 declined",
+  "out": "card 4111-1111-1111-1112 declined"
+ },
+ {
+  "in": "ts 1732345678901 block 4000000000000000 n",
+  "out": "ts 1732345678901 block 4000000000000000 n"
+ },
+ {
+  "in": "amex 378282246310005 ok",
+  "out": "amex <card> ok"
+ },
+ {
+  "in": "the quick brown fox jumps over the lazy dog and then runs away into the deep dark forest again",
+  "out": "the quick brown fox jumps over the lazy dog and then runs away into the deep dark forest again"
+ },
+ {
+  "in": "Timeout after 3021ms for user 8812",
+  "out": "Timeout after 3021ms for user 8812"
+ },
+ {
+  "in": "tokens used: 1234",
+  "out": "tokens used: 1234"
+ }
+]
