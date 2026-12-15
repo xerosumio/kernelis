@@ -71,7 +71,9 @@ sudo bash install.sh --url https://<your Axioryn domain> --token <ingest token>
 Run it again to upgrade (settings are kept). Before changing anything it checks the OS, memory,
 disk, connectivity and its ports, and stops with nothing changed if a port is taken by something
 else. `--uninstall` removes only what the installer created (it keeps a manifest) and prints what it
-removed and what it kept. `--no-logs`, `--no-trivy` and `--no-auto-update` turn those parts off. All
+removed and what it kept. `--no-logs`, `--no-ssh`, `--no-containers`, `--no-http`, `--no-trivy` and
+`--no-auto-update` turn those parts off; `--profile minimal` turns off all but host metrics, packages and
+the security checks. `--plan` shows what a set of options would change. All
 options are listed at the top of [install.sh](install.sh). It needs root, systemd, curl and python3.
 
 On an installed server: `sudo kernelis-update` upgrades now, `sudo kernelis-preview` shows what is
@@ -91,11 +93,11 @@ sudo /usr/bin/python3 /opt/kernelis/farsight/run.py -c /etc/kernelis/farsight.js
 
 ## Names you will see
 
-Some old names remain where changing them would break installed agents: metric names are
-`huluwa_*`, the release signing identity is `huluwa-release` with namespace `huluwa-agent`, and
-servers installed before the rename keep `/opt/huluwa`, `/etc/huluwa` and `/var/lib/huluwa` (an
-upgrade renames their units to `kernelis-*`; uninstalling and reinstalling moves the files too).
-"titan" in comments is the Axioryn server.
+Metrics are `axioryn_*`, units are `kernelis-*`, and files live in `/opt/kernelis`, `/etc/kernelis`
+and `/var/lib/kernelis`. Servers installed under the agent's earlier name are moved there on their
+next upgrade (settings, token and buffered data are kept); if a move is not possible the agent keeps
+running where it is and reports `axioryn_agent_legacy_layout 1`. "titan" in comments is the Axioryn
+server.
 
 ## Verify before you install
 
@@ -113,12 +115,12 @@ SHA256:On9HNSBJyP4n4JWH7c8mjP4BFP7rumi910CfPH+8pCw
    ```
 2. Download the release list, its signature and install.sh from your Axioryn server, and check the signature (OpenSSH 8.1+):
    ```bash
-   for f in release.txt release.txt.sig install.sh; do curl -fsSLO https://<your Axioryn domain>/farsight/$f; done
-   ssh-keygen -Y verify -f release.pub -I huluwa-release -n huluwa-agent -s release.txt.sig < release.txt
+   for f in kernelis-release.txt kernelis-release.txt.sig install.sh; do curl -fsSLO https://<your Axioryn domain>/farsight/$f; done
+   ssh-keygen -Y verify -f release.pub -I kernelis-release -n kernelis-agent -s kernelis-release.txt.sig < kernelis-release.txt
    ```
 3. Check install.sh against the signed list. The two hashes must be equal:
    ```bash
-   grep ' install.sh$' release.txt; sha256sum install.sh
+   grep ' install.sh$' kernelis-release.txt; sha256sum install.sh
    ```
 4. Read it, then install. `--require-signed` stops with nothing changed if any collector downloaded from the server does not match the signed list:
    ```bash
@@ -132,8 +134,8 @@ A `release.pub` downloaded from the server is only kept if it matches the pinned
 
 ## Releases
 
-`collectors/release.txt` lists the sha256 of `install.sh` and of every file it installs, and
-`release.txt.sig` signs it (`ssh-keygen -Y`, namespace `huluwa-agent`). Check that the files in a
+`collectors/kernelis-release.txt` lists the sha256 of `install.sh` and of every file it installs, and
+`kernelis-release.txt.sig` signs it (`ssh-keygen -Y`, identity `kernelis-release`, namespace `kernelis-agent`). Check that the files in a
 checkout are the signed release:
 
 ```bash
