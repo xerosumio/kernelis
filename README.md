@@ -4,25 +4,30 @@ Kernelis is the server agent of [Axioryn](https://axioryn.com), the AI security 
 It runs on each server you monitor, reads what is happening there, and sends it to your Axioryn
 server. It is open source so you can read exactly what runs on your machines before you install it.
 
-- **Read-only.** It never restarts, reconfigures or patches anything on the server.
-- **No inbound ports.** Everything it runs listens on `127.0.0.1` only. It only sends, over HTTPS.
-- **Secrets are masked on the host**, before a log line leaves the server ([collectors/masking.py](collectors/masking.py)).
+- **Read-only.** It never restarts, reconfigures or patches your apps, and takes no commands: there is no shell and no command channel.
+- **No inbound ports.** Its local ports listen on `127.0.0.1` only (19100, 18429, and 19400 with `--api`). It only sends, over HTTPS.
+- **Secrets are masked on the host**, before a log line leaves the server ([collectors/masking.py](collectors/masking.py)). Masking covers known key and password patterns; a secret an app writes in an unusual format can slip through, so `--no-logs` turns log samples off.
 - **Bounded.** All of its services share one systemd slice: at most 15% of RAM (256 MB to 3 GB) and a
   quarter of the CPUs, enforced by the kernel. If it runs out, the agent slows down, not your apps.
 - **Signed updates.** Servers upgrade themselves only to a release signed with the release key
   ([sign-release.sh](sign-release.sh)), so a compromised Axioryn server cannot push code to them.
+  The key's fingerprint is pinned in install.sh; see [Verify before you install](#verify-before-you-install).
+- **Leaves your own monitoring alone.** Its units and ports have their own names. If your own
+  node_exporter, Prometheus or vmagent is running, the installer says so and does not touch it.
 
 ## What it installs
 
 | Component | What it does |
 |---|---|
-| node_exporter (`127.0.0.1:9100`) | CPU, memory, disk, network, plus the collectors' text files |
-| vmagent (`127.0.0.1:8429`) | Scrapes the local exporters and pushes to Axioryn. While Axioryn is unreachable it buffers on disk (about 1 GB, only with 22 GB or more free), otherwise in memory |
+| node_exporter (`kernelis-node-exporter`, `127.0.0.1:19100`) | CPU, memory, disk, network, plus the collectors' text files |
+| vmagent (`kernelis-vmagent`, `127.0.0.1:18429`) | Scrapes the local exporters and pushes to Axioryn. While Axioryn is unreachable it buffers on disk (about 1 GB, only with 22 GB or more free), otherwise in memory |
 | collectors (Python 3, standard library only) | The checks below, every minute, every 6 hours or daily |
 | Trivy client (optional) | Vulnerabilities in app dependencies and container images; the database stays on the Axioryn server |
-| Beyla (off by default, `--api`) | API statistics through eBPF, for apps with no proxy in front |
+| Beyla (off by default, `--api`, `127.0.0.1:19400`) | API statistics through eBPF, for apps with no proxy in front |
 
-Third-party binaries are pinned by version and sha256 in [install.sh](install.sh).
+Third-party binaries are pinned by version and sha256 in [install.sh](install.sh). All units are named
+`kernelis-*` and run in `kernelis.slice`. New installs use `/opt/kernelis`, `/etc/kernelis`,
+`/var/lib/kernelis` and the system user `kernelis`.
 
 ## What it collects
 
@@ -42,6 +47,15 @@ Third-party binaries are pinned by version and sha256 in [install.sh](install.sh
 
 ## Install
 
+See every change first, without root. `--plan` lists the files, units, user, local ports and
+outbound endpoints it would create, checks for conflicts, and changes nothing. `--preview-data` runs
+the collectors once and prints what would be sent, and sends nothing:
+
+```bash
+curl -fsSL https://<your Axioryn domain>/install.sh | bash -s -- --plan
+curl -fsSL https://<your Axioryn domain>/install.sh | bash -s -- --preview-data
+```
+
 In Axioryn, an organisation admin finds the ingest token in Settings. On the server:
 
 ```bash
@@ -54,21 +68,67 @@ Or from a checkout of this repository:
 sudo bash install.sh --url https://<your Axioryn domain> --token <ingest token>
 ```
 
-Run it again to upgrade (settings are kept); `--uninstall` removes everything it installed. All options
-are listed at the top of [install.sh](install.sh). It needs root, systemd, curl and python3.
+Run it again to upgrade (settings are kept). Before changing anything it checks the OS, memory,
+disk, connectivity and its ports, and stops with nothing changed if a port is taken by something
+else. `--uninstall` removes only what the installer created (it keeps a manifest) and prints what it
+removed and what it kept. `--no-logs`, `--no-trivy` and `--no-auto-update` turn those parts off. All
+options are listed at the top of [install.sh](install.sh). It needs root, systemd, curl and python3.
+
+On an installed server: `sudo kernelis-update` upgrades now, `sudo kernelis-preview` shows what is
+sent, `journalctl -u kernelis-update` shows the upgrade history.
+
+Measure what it costs on your own hardware (CPU, memory, disk I/O and bytes sent by `kernelis.slice`):
+
+```bash
+sudo bash bench.sh 60
+```
 
 Debug the collectors locally:
 
 ```bash
-sudo /usr/bin/python3 /opt/huluwa/farsight/run.py -c /etc/huluwa/farsight.json --only host_security --print
+sudo /usr/bin/python3 /opt/kernelis/farsight/run.py -c /etc/kernelis/farsight.json --only host_security --print
 ```
 
 ## Names you will see
 
-Kernelis started inside an internal project, and its wire format kept the old names: metrics are
-`huluwa_*`, files live in `/opt/huluwa`, `/etc/huluwa` and `/var/lib/huluwa`, systemd units are
-`huluwa-*`. "titan" in comments is the Axioryn server. Renaming them would break every installed agent,
-so they stay.
+Some old names remain where changing them would break installed agents: metric names are
+`huluwa_*`, the release signing identity is `huluwa-release` with namespace `huluwa-agent`, and
+servers installed before the rename keep `/opt/huluwa`, `/etc/huluwa` and `/var/lib/huluwa` (an
+upgrade renames their units to `kernelis-*`; uninstalling and reinstalling moves the files too).
+"titan" in comments is the Axioryn server.
+
+## Verify before you install
+
+The release key's fingerprint is:
+
+```
+SHA256:On9HNSBJyP4n4JWH7c8mjP4BFP7rumi910CfPH+8pCw
+```
+
+1. Check the key in this repository against it:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/xerosumio/kernelis/main/collectors/release.pub -o release.pub
+   awk '{print $3, $4}' release.pub | ssh-keygen -lf -
+   # 256 SHA256:On9HNSBJyP4n4JWH7c8mjP4BFP7rumi910CfPH+8pCw no comment (ED25519)
+   ```
+2. Download the release list, its signature and install.sh from your Axioryn server, and check the signature (OpenSSH 8.1+):
+   ```bash
+   for f in release.txt release.txt.sig install.sh; do curl -fsSLO https://<your Axioryn domain>/farsight/$f; done
+   ssh-keygen -Y verify -f release.pub -I huluwa-release -n huluwa-agent -s release.txt.sig < release.txt
+   ```
+3. Check install.sh against the signed list. The two hashes must be equal:
+   ```bash
+   grep ' install.sh$' release.txt; sha256sum install.sh
+   ```
+4. Read it, then install. `--require-signed` stops with nothing changed if any collector downloaded from the server does not match the signed list:
+   ```bash
+   sudo bash install.sh --url https://<your Axioryn domain> --token <ingest token> --require-signed
+   ```
+
+Use `/farsight/install.sh`: the copy at `/install.sh` has your server's address filled in, so its hash differs.
+
+A `release.pub` downloaded from the server is only kept if it matches the pinned fingerprint, and
+`kernelis-update` checks it again before every upgrade.
 
 ## Releases
 
