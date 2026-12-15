@@ -26,10 +26,10 @@ logs the forwarded address (nginx real_ip, Traefik/Caddy trusted proxies).
 Latency: Traefik, Caddy, HAProxy and Envoy log it by default. nginx needs $request_time at the
 end of the line, e.g.:
 
-    log_format huluwa '$remote_addr - $remote_user [$time_local] "$request" $status '
+    log_format kernelis '$remote_addr - $remote_user [$time_local] "$request" $status '
                       '$body_bytes_sent "$http_referer" "$http_user_agent" '
                       '$request_time $upstream_response_time';
-    access_log /var/log/nginx/access.log huluwa;
+    access_log /var/log/nginx/access.log kernelis;
 
 Traefik writes no access log unless asked (--accesslog=true, or accessLog: {} in its static
 config); Caddy only for sites with a `log` directive.

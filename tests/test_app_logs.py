@@ -232,7 +232,7 @@ def test_system_logs(monkeypatch):
         {"__CURSOR": "c1", "MESSAGE": "Out of memory: Killed process 4242 (beyla)", "PRIORITY": "3", "_TRANSPORT": "kernel", "__REALTIME_TIMESTAMP": "1764000000000000"},
         {"__CURSOR": "c2", "MESSAGE": "Accepted publickey for ubuntu from 203.0.113.9", "PRIORITY": "6", "SYSLOG_FACILITY": "10", "SYSLOG_IDENTIFIER": "sshd", "_SYSTEMD_UNIT": "ssh.service"},
         {"__CURSOR": "c3", "MESSAGE": "Started nginx.service", "PRIORITY": "6", "_SYSTEMD_UNIT": "init.scope"},
-        {"__CURSOR": "c4", "MESSAGE": "huluwa-beyla.service: Main process exited, status=9/KILL password=hunter2", "PRIORITY": "4", "_SYSTEMD_UNIT": "huluwa-beyla.service"},
+        {"__CURSOR": "c4", "MESSAGE": "kernelis-beyla.service: Main process exited, status=9/KILL password=hunter2", "PRIORITY": "4", "_SYSTEMD_UNIT": "kernelis-beyla.service"},
         {"__CURSOR": "c5", "MESSAGE": "ERROR in app", "PRIORITY": "3", "CONTAINER_NAME": "web-1"},
     ]
 
@@ -251,7 +251,7 @@ def test_system_logs(monkeypatch):
     st = {"cursor": "c0"}
     syslog = []
     list(L.journal_entries(st, syslog))
-    assert [(s["unit"], s["level"]) for s in syslog] == [("kernel", "err"), ("ssh", "info"), ("huluwa-beyla", "warning")]
+    assert [(s["unit"], s["level"]) for s in syslog] == [("kernel", "err"), ("ssh", "info"), ("kernelis-beyla", "warning")]
     assert syslog[0]["kind"] == "syslog" and syslog[0]["_time"].startswith("2025-11-24T16:00:00")
     assert "hunter2" not in syslog[2]["_msg"]
     assert st["syslog_levels"] == {"err": 1, "info": 1, "warning": 1}
@@ -260,3 +260,29 @@ def test_system_logs(monkeypatch):
     st, syslog = {"cursor": "c0"}, []
     list(L.journal_entries(st, syslog))
     assert len(syslog) == 1 and st["syslog_dropped"] == 2
+
+
+def test_preview_backfill_reads_the_tail_from_a_whole_line(tmp_path):
+    p = tmp_path / "app.log"
+    p.write_text("".join("line %d\n" % i for i in range(100)) + "partial")
+    st = {}
+    lines, _ = L.read_new(str(p), st, backfill=40)
+    assert lines and all(x.startswith("line ") for x in lines) and lines[-1] == "line 99"
+    assert int(lines[0].split()[1]) > 90  # only the tail, never a cut line
+    with open(p, "a") as f:
+        f.write(" done\n")
+    assert L.read_new(str(p), st)[0] == ["partial done"]  # then incrementally as usual
+
+
+def test_preview_samples_are_written_not_sent(tmp_path, monkeypatch):
+    def no_network(*a, **k):
+        raise AssertionError("preview must not send")
+
+    monkeypatch.setattr(L.urllib.request, "urlopen", no_network)
+    out = tmp_path / "samples.jsonl"
+    state = {}
+    L.ship({"ship_url": "https://platform/insert/jsonline", "preview_file": str(out), "asset_id": "a1"}, state,
+           [{"_msg": "ERROR x", "app": "api"}])
+    rows = [__import__("json").loads(x) for x in out.read_text().splitlines()]
+    assert rows == [{"_msg": "ERROR x", "app": "api", "asset_id": "a1", "stream": "pending"}]
+    assert state["pending"] == []

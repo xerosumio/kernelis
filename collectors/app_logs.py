@@ -33,8 +33,12 @@ searched on the web UI. Container output is not included (the error samples abov
 
 Config (farsight.json -> "logs"):
   {"enabled": true, "files": [{"app": "worker", "path": "/srv/worker/*.log"}],
-   "ship_url": "https://titan/insert/jsonline", "token_file": "/etc/huluwa/ingest-token",
+   "ship_url": "https://titan/insert/jsonline", "token_file": "/etc/kernelis/ingest-token",
    "asset_id": "i-0abc...", "journald": true, "docker": true, "open_files": true}
+
+Preview (run.py --preview, kernelis-preview): "preview_file" set = samples are appended to that file
+instead of being sent; "backfill_bytes" / "backfill_seconds" = on first sight, read the last N bytes of
+each file and the last N seconds of journald instead of starting at the end (so there is something to show).
 """
 
 from __future__ import annotations
@@ -235,7 +239,9 @@ class Grouper:
 
 
 # ------------------------------------------------------------------ sources
-OWN_UNITS = {"huluwa-collectors", "huluwa-vmagent", "huluwa-beyla", "node_exporter"}
+# the agent's own units; huluwa-* are the names installs used before (until their next upgrade)
+OWN_UNITS = {"kernelis-collectors", "kernelis-vmagent", "kernelis-beyla", "kernelis-node-exporter", "kernelis-vulns", "kernelis-update",
+             "huluwa-collectors", "huluwa-vmagent", "huluwa-beyla"}
 SKIP_IDENTIFIERS = {"sshd", "sshd-session", "sudo"}  # ssh_login collector covers these
 SKIP_PROCESSES = {"rsyslogd", "syslog-ng", "systemd-journal", "systemd-journald", "journalctl",
                   "vmagent", "node_exporter", "beyla", "dockerd", "containerd", "tail", "less"}
@@ -247,15 +253,25 @@ SYSTEM_AGENTS = re.compile(
     r"walinuxagent|waagent|hostguard|uniagent|aliyun-service|AliYunDun.*|qemu-guest-agent|ec2-instance-connect")
 LOGISH = re.compile(r"(?:\.log|\.out|\.err|\.log\.\d+)$|/logs?/[^/]+$", re.I)
 SKIP_PATH = re.compile(r"^/(?:proc|sys|dev|run/systemd)/|^/var/log/journal/|^/var/lib/docker/containers/|"
-                       r"^/var/lib/huluwa/|\.(?:gz|zst|xz|bz2|zip)$|access[^/]*$|/lastlog$|/[wb]tmp$", re.I)
+                       r"^/var/lib/(?:kernelis|huluwa)/|\.(?:gz|zst|xz|bz2|zip)$|access[^/]*$|/lastlog$|/[wb]tmp$", re.I)
 
 
-def read_new(path: str, st: dict):
-    """New complete lines since last run. First sight starts at the end (no backfill)."""
+def read_new(path: str, st: dict, backfill: int = 0):
+    """New complete lines since last run. First sight starts at the end (no backfill), or
+    `backfill` bytes before it (preview only), from the next whole line."""
     info = os.stat(path)
     if st.get("inode") is None:
-        st.update({"inode": info.st_ino, "offset": info.st_size})
-        return [], 0
+        if not backfill or not info.st_size:
+            st.update({"inode": info.st_ino, "offset": info.st_size})
+            return [], 0
+        start = max(0, info.st_size - backfill)
+        with open(path, "rb") as f:
+            f.seek(start)
+            data = f.read(backfill)
+        nl = data.find(b"\n") + 1 if start else 0
+        cut = data.rfind(b"\n") + 1
+        st.update({"inode": info.st_ino, "offset": start + cut})
+        return data[nl:cut].decode("utf-8", "replace").splitlines() if cut > nl else [], 0
     pos = st.get("offset", 0)
     if st["inode"] != info.st_ino or info.st_size < pos:
         pos = 0  # rotated / truncated
@@ -369,11 +385,15 @@ def open_log_files() -> list:
     return list(found.values())
 
 
-def journal_entries(st: dict, syslog: list | None = None):
+def journal_entries(st: dict, syslog: list | None = None, backfill: int = 0):
     """Yield (app, message, priority, time) of new journald entries; keeps the cursor in st.
 
-    syslog: collects the system log lines to ship (see the module doc), before any filtering."""
-    if not st.get("cursor"):
+    syslog: collects the system log lines to ship (see the module doc), before any filtering.
+    backfill: on first sight read the last that many seconds instead of starting now (preview)."""
+    fields = "MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,CONTAINER_NAME,_TRANSPORT,_COMM,SYSLOG_FACILITY"
+    if not st.get("cursor") and backfill:
+        cmd = ["journalctl", "-o", "json", "--no-pager", "--since", "@%d" % int(time.time() - backfill), "--output-fields=" + fields]
+    elif not st.get("cursor"):
         r = subprocess.run(["journalctl", "-n", "1", "-o", "json", "--no-pager"],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
         lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
@@ -382,8 +402,8 @@ def journal_entries(st: dict, syslog: list | None = None):
         except (IndexError, ValueError):
             st["cursor"] = None
         return
-    fields = "MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,CONTAINER_NAME,_TRANSPORT,_COMM,SYSLOG_FACILITY"
-    cmd = ["journalctl", "-o", "json", "--no-pager", "--after-cursor", st["cursor"], "--output-fields=" + fields]
+    else:
+        cmd = ["journalctl", "-o", "json", "--no-pager", "--after-cursor", st["cursor"], "--output-fields=" + fields]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     n = 0
     try:
@@ -392,7 +412,7 @@ def journal_entries(st: dict, syslog: list | None = None):
                 e = json.loads(raw)
             except ValueError:
                 continue
-            st["cursor"] = e.get("__CURSOR", st["cursor"])
+            st["cursor"] = e.get("__CURSOR", st.get("cursor"))
             n += 1
             if n > MAX_JOURNAL:
                 st["skipped"] = st.get("skipped", 0) + 1
@@ -505,7 +525,7 @@ def read_sources(cfg: dict, state: dict, run: Run) -> dict:
         st = files_st.setdefault(key, {})
         st["seen"] = run.now
         try:
-            lines, sk = read_new(path, st)
+            lines, sk = read_new(path, st, int(cfg.get("backfill_bytes") or 0))
         except OSError:
             return
         skipped += sk
@@ -526,7 +546,7 @@ def read_sources(cfg: dict, state: dict, run: Run) -> dict:
         groupers: dict = {}
         n = 0
         try:
-            for app, msg, prio, t in journal_entries(js, run.syslog if cfg.get("system", True) else None):
+            for app, msg, prio, t in journal_entries(js, run.syslog if cfg.get("system", True) else None, int(cfg.get("backfill_seconds") or 0)):
                 n += 1
                 g = groupers.get(app)
                 if g is None:
@@ -567,11 +587,17 @@ def read_sources(cfg: dict, state: dict, run: Run) -> dict:
 
 def ship(cfg: dict, state: dict, samples: list, key: str = "pending", stream: str = "asset_id,app") -> None:
     pending = (state.get(key) or []) + samples
+    if pending and cfg.get("preview_file"):  # preview: written down, never sent
+        with open(cfg["preview_file"], "a", encoding="utf-8") as f:
+            for s in pending:
+                f.write(json.dumps(dict(s, asset_id=cfg.get("asset_id", ""), stream=key), ensure_ascii=False) + "\n")
+        state[key] = []
+        return
     if not pending or not cfg.get("ship_url"):
         state[key] = []
         return
     try:
-        with open(cfg.get("token_file", "/etc/huluwa/ingest-token"), encoding="utf-8") as f:
+        with open(cfg.get("token_file", "/etc/kernelis/ingest-token"), encoding="utf-8") as f:
             token = f.read().strip()
     except OSError:
         token = ""
@@ -586,6 +612,7 @@ def ship(cfg: dict, state: dict, samples: list, key: str = "pending", stream: st
         state[key] = []
         counter = "shipped" if key == "pending" else key + "_shipped"
         state[counter] = state.get(counter, 0) + len(pending)
+        state[counter + "_bytes"] = state.get(counter + "_bytes", 0) + len(body)
     except Exception:  # noqa: BLE001 - titan down: keep a few for next time
         keep = pending[-MAX_PENDING:]
         counter = "dropped" if key == "pending" else key + "_dropped"
@@ -628,6 +655,8 @@ def emit(metrics, state: dict, kinds: dict, now: float) -> None:
     metrics.add("huluwa_log_skipped_bytes_total", state.get("skipped_bytes", 0),
                 "Log bytes skipped because a source wrote more than 20 MB in a minute.", "counter")
     metrics.add("huluwa_log_samples_shipped_total", state.get("shipped", 0), "Error samples sent to titan.", "counter")
+    metrics.add("huluwa_log_shipped_bytes_total", state.get("shipped_bytes", 0) + state.get("syslog_shipped_bytes", 0),
+                "Bytes of error samples and system log lines sent to titan (uncompressed request bodies).", "counter")
     metrics.add("huluwa_log_samples_dropped_total", state.get("dropped", 0),
                 "Error samples dropped because titan was unreachable.", "counter")
     js = state.get("journal") or {}

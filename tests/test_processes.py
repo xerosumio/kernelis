@@ -81,7 +81,7 @@ def test_collect(tmp_path, monkeypatch):
         20: ("postgres", "/usr/lib/postgresql/16/bin/postgres", ["postgres"], 500, start_old, 25600, 10**9 + 60 * 2**20, 10**8, dock),
     })
     m = Metrics()
-    svc = "Id=huluwa-beyla.service\nLoadState=loaded\nActiveState=failed\nNRestarts=7\n\nId=huluwa-vmagent.service\nLoadState=loaded\nActiveState=active\nNRestarts=0\n\nId=node_exporter.service\nLoadState=not-found\nActiveState=inactive\nNRestarts=0\n"
+    svc = "Id=kernelis-beyla.service\nLoadState=loaded\nActiveState=failed\nNRestarts=7\n\nId=kernelis-vmagent.service\nLoadState=loaded\nActiveState=active\nNRestarts=0\n\nId=kernelis-node-exporter.service\nLoadState=not-found\nActiveState=inactive\nNRestarts=0\n"
     pr.collect({}, m, state, proc=root2, now=t0 + 60, names={CID: "billing-db-1"}, run=lambda a: svc)
     text = m.render()
     line = lambda name, proc: next(l for l in text.splitlines() if l.startswith(name + "{") and 'process="%s"' % proc in l)
@@ -90,9 +90,9 @@ def test_collect(tmp_path, monkeypatch):
     assert line("huluwa_process_disk_read_bytes_per_second", "postgres").endswith(" 1048576")
     assert line("huluwa_process_disk_write_bytes_per_second", "postgres").endswith(" 0")
     assert 'container="billing-db-1"' in line("huluwa_process_cpu_cores", "postgres")
-    assert 'huluwa_agent_service_restarts_total{service="huluwa-beyla"} 7' in text
-    assert 'huluwa_agent_service_failed{service="huluwa-beyla"} 1' in text
-    assert 'huluwa_agent_service_failed{service="huluwa-vmagent"} 0' in text
+    assert 'huluwa_agent_service_restarts_total{service="kernelis-beyla"} 7' in text
+    assert 'huluwa_agent_service_failed{service="kernelis-beyla"} 1' in text
+    assert 'huluwa_agent_service_failed{service="kernelis-vmagent"} 0' in text
     assert "node_exporter" not in text  # not installed
     assert "[kswapd0]" not in text  # gone and never used anything
 

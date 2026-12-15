@@ -13,6 +13,11 @@
 #
 #   bash farsight/sign-release.sh --check     # is the signed release the current files? (exit 1 if not)
 #
+# install.sh pins the key's fingerprint (RELEASE_KEY_FP): a release.pub downloaded from the platform
+# is trusted only if it matches. --init writes it; --check fails if it does not match release.pub.
+# The signing identity and namespace below are legacy names; every installed agent verifies with
+# them, so they stay.
+#
 # release.txt lists the sha256 of install.sh and of every collector it installs; the signature
 # covers release.txt. Needs OpenSSH 8.1+ (ssh-keygen -Y), also on Windows (Git Bash).
 set -euo pipefail
@@ -20,6 +25,10 @@ cd "$(dirname "$0")"
 NS=huluwa-agent
 ID=huluwa-release
 OUT=collectors/release.txt
+
+fingerprint() {  # release.pub -> SHA256:... (as ssh-keygen -lf prints it)
+  awk '{print $3, $4}' "$1" | ssh-keygen -lf - | awk '{print $2}'
+}
 
 manifest() {
   local cols f
@@ -39,10 +48,18 @@ case "${1:-}" in
     read -r type key _ <"$pub"
     [ "$type" = ssh-ed25519 ] || { echo "expected an ssh-ed25519 public key" >&2; exit 1; }
     printf '%s namespaces="%s" %s %s\n' "$ID" "$NS" "$type" "$key" >collectors/release.pub
-    echo "wrote farsight/collectors/release.pub; commit it, then sign a release"
+    fp=$(fingerprint collectors/release.pub)
+    sed -i "s|^  local RELEASE_KEY_FP=\".*\"|  local RELEASE_KEY_FP=\"$fp\"|" install.sh
+    grep -q "RELEASE_KEY_FP=\"$fp\"" install.sh || { echo "could not pin $fp in install.sh" >&2; exit 1; }
+    echo "wrote farsight/collectors/release.pub and pinned $fp in install.sh; commit both, then sign a release"
+    echo "servers installed with another key only take releases signed with it: re-run install.sh on them by hand"
     ;;
   --check)
     [ -f "$OUT" ] && [ -f "$OUT.sig" ] || { echo "no signed release (farsight/$OUT)"; exit 1; }
+    if [ -f collectors/release.pub ]; then
+      fp=$(fingerprint collectors/release.pub)
+      grep -q "^  local RELEASE_KEY_FP=\"$fp\"$" install.sh || { echo "install.sh does not pin the key in collectors/release.pub ($fp)"; exit 1; }
+    fi
     if [ "$(manifest)" != "$(cat "$OUT")" ]; then
       echo "install.sh or a collector changed since the last signed release: servers will not upgrade until it is signed"
       exit 1
@@ -54,7 +71,7 @@ case "${1:-}" in
     echo "signed release is up to date"
     ;;
   ""|-h|--help)
-    sed -n '2,17p' "$0"
+    sed -n '2,22p' "$0"
     ;;
   *)
     key=$1

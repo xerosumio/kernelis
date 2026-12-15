@@ -5,12 +5,14 @@ Runs every minute from a systemd timer. Each collector writes its own
 node_exporter textfile (<textfile_dir>/huluwa_<name>.prom); node_exporter
 serves them and the local vmagent ships them to titan, labelled asset_id.
 
-  run.py [-c /etc/huluwa/farsight.json] [--only git_version] [--print]
+  run.py [-c /etc/kernelis/farsight.json] [--only git_version] [--print]
+  run.py -c farsight.json --preview DIR     run once into DIR and show what would be sent; sends nothing
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import socket
@@ -46,7 +48,7 @@ COLLECTORS = {
     "vulns": ("security", vulns.collect),
     "app_vulns": ("trivy", app_vulns.collect),
 }
-# run only when named with --only (own timer: huluwa-vulns.timer, every 6 hours)
+# run only when named with --only (own timer: kernelis-vulns.timer, every 6 hours)
 SLOW = {"vulns", "app_vulns"}
 
 
@@ -70,15 +72,19 @@ def agent_metrics(cfg: dict) -> Metrics:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-c", "--config", default="/etc/huluwa/farsight.json")
+    ap.add_argument("-c", "--config", default="/etc/kernelis/farsight.json")
     ap.add_argument("--only", action="append", choices=sorted(COLLECTORS))
     ap.add_argument("--print", action="store_true", help="print metrics instead of writing textfiles")
+    ap.add_argument("--preview", metavar="DIR", help="run once into DIR (fresh state) and show what would be sent; sends nothing")
+    ap.add_argument("--full", action="store_true", help="with --preview: print every series, not a few per metric")
     args = ap.parse_args(argv)
 
     with open(args.config, encoding="utf-8") as f:
         cfg = json.load(f)
-    textfile_dir = cfg.get("textfile_dir", "/var/lib/huluwa/textfile")
-    state_dir = cfg.get("state_dir", "/var/lib/huluwa/state")
+    if args.preview:
+        return preview(cfg, args.preview, args.only, args.full)
+    textfile_dir = cfg.get("textfile_dir", "/var/lib/kernelis/textfile")
+    state_dir = cfg.get("state_dir", "/var/lib/kernelis/state")
 
     rc = 0
     if not args.only:
@@ -114,6 +120,117 @@ def main(argv=None) -> int:
         else:
             write_atomic(os.path.join(textfile_dir, "huluwa_%s.prom" % name), text)
     return rc
+
+
+# ------------------------------------------------------------------ preview
+# What each collector needs root for; shown when the preview does not run as root (the agent does).
+NEEDS_ROOT = {
+    "ssh_login": "auth.log / secure and the journal of sshd",
+    "app_logs": "other users' log files and processes, the full journal, Docker's container logs",
+    "host_security": "which process owns each port, other users' processes, firewall rules (iptables-save / nft)",
+    "docker_containers": "the Docker socket (/var/run/docker.sock)",
+    "processes": "other users' disk IO (/proc/*/io)",
+    "git_version": "other users' git checkouts and the working directories of their processes",
+    "http_access": "access logs of the proxies (often root / adm only), the Docker socket",
+}
+
+
+def preview(cfg: dict, out: str, only=None, full: bool = False) -> int:
+    """Run the collectors once into OUT with a fresh state and print what the agent would send.
+
+    Nothing leaves the server: error samples and system log lines are written to OUT/log-samples.jsonl
+    instead of being sent, and the vulnerability scan of app dependencies and images (Trivy) is
+    skipped, as it needs the platform's database. Logs are read from the last hour (journald) and the
+    last 64 KB of each file, so there is something to show; the agent itself starts at the end."""
+    cfg = copy.deepcopy(cfg)
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    cfg["textfile_dir"] = os.path.join(out, "textfile")
+    cfg["state_dir"] = os.path.join(out, "state")
+    for d in (cfg["textfile_dir"], cfg["state_dir"]):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    samples_file = os.path.join(out, "log-samples.jsonl")
+    if cfg.get("logs"):
+        cfg["logs"].update(ship_url="", preview_file=samples_file, backfill_bytes=64 * 1024, backfill_seconds=3600)
+    trivy_on = bool((cfg.get("trivy") or {}).get("enabled"))
+    if cfg.get("trivy"):
+        cfg["trivy"]["enabled"] = False
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    w = sys.stdout.write
+    w("Kernelis data preview: the collectors ran once on this server; NOTHING was sent.\n")
+    if not root:
+        w("\nNot running as root. The agent runs its collectors as root, so it sees more than this preview:\n")
+        for name, why in NEEDS_ROOT.items():
+            w("  %-18s %s\n" % (name, why))
+        w("Run it with sudo to see everything.\n")
+
+    all_text = []
+    agent = agent_metrics(cfg).render()
+    all_text.append(agent)
+    results = [("agent", agent, None)]
+    for name, (section, fn) in COLLECTORS.items():
+        if only and name not in only:
+            continue
+        if name == "app_vulns" and trivy_on:
+            continue  # explained below
+        sub = cfg.get(section)
+        if sub is None or sub.get("enabled") is False:
+            results.append((name, "", "off: install.sh option, or nothing configured"))
+            continue
+        m = Metrics()
+        start = time.time()
+        err = None
+        try:
+            fn(sub, m, {})
+        except Exception as e:  # noqa: BLE001
+            err = "failed: %s" % e
+        text = m.render()
+        all_text.append(text)
+        results.append((name, text, err or "%.1f s" % (time.time() - start)))
+    write_atomic(os.path.join(out, "metrics.prom"), "".join(all_text))
+
+    w("\n== Metrics: pushed every 30 s by vmagent (labelled asset_id) ==\n")
+    total_series = total_bytes = 0
+    for name, text, note in results:
+        lines = [x for x in text.splitlines() if x and not x.startswith("#")]
+        total_series += len(lines)
+        total_bytes += len(text.encode("utf-8"))
+        w("\n-- %s: %d series%s\n" % (name, len(lines), " (%s)" % note if note else ""))
+        by_metric: dict = {}
+        for x in lines:
+            by_metric.setdefault(x.split("{", 1)[0].split(" ", 1)[0], []).append(x)
+        for metric, xs in by_metric.items():
+            shown = xs if full else xs[:2]
+            w("   %s  (%d)\n" % (metric, len(xs)))
+            for x in shown:
+                w("      %s\n" % (x if len(x) <= 300 else x[:297] + "..."))
+    if trivy_on and (not only or "app_vulns" in only):
+        w("\n-- app_vulns: not run in the preview (needs the platform's vulnerability database). Once a day it sends the\n"
+          "   names and versions of the packages found in app dependencies and running images, and gets back the\n"
+          "   vulnerabilities; metrics huluwa_app_vulns / huluwa_app_vuln. --no-trivy turns it off.\n")
+    w("\nTotal: %d series from the collectors, %d KB uncompressed per scrape.\n" % (total_series, total_bytes // 1024 + 1))
+    w("Plus node_exporter's standard host metrics (node_cpu_*, node_memory_*, node_filesystem_*, node_disk_*,\n"
+      "node_network_*, node_load*, ...: CPU, memory, disks, network; no file contents, no process arguments).\n")
+
+    w("\n== Log lines: sent to the platform's log store (secrets masked before they leave) ==\n")
+    samples = []
+    try:
+        with open(samples_file, encoding="utf-8") as f:
+            samples = [json.loads(x) for x in f if x.strip()]
+    except OSError:
+        pass
+    if not cfg.get("logs") or not cfg["logs"].get("enabled", True):
+        w("off (--no-logs)\n")
+    else:
+        errors = [s for s in samples if s.get("stream") == "pending"]
+        syslog = [s for s in samples if s.get("stream") == "syslog"]
+        w("error samples (at most 3 per error per 10 min): %d from the last hour; system log lines (warning and worse, auth): %d\n"
+          % (len(errors), len(syslog)))
+        for s in (errors if full else errors[:5]) + (syslog if full else syslog[:5]):
+            msg = str(s.get("_msg", "")).replace("\n", " | ")
+            w("   [%s %s] %s\n" % (s.get("app") or s.get("unit") or s.get("kind", ""), s.get("level", s.get("source", "")),
+                                 msg if len(msg) <= 240 else msg[:237] + "..."))
+    w("\nEverything above is in %s (metrics.prom, log-samples.jsonl).\n" % out)
+    return 0
 
 
 if __name__ == "__main__":

@@ -137,6 +137,21 @@ def test_apt_security_updates():
     ]
 
 
+def test_apt_sources():
+    calls = []
+
+    def run(cmd, timeout=600):
+        calls.append(cmd)
+        # dpkg-query prints the found ones and exits non-zero for the rest
+        return 1, "openssh-server openssh\nlibssl3:amd64 openssl\ncurl curl\n"
+
+    assert vulns.apt_sources(["openssh-server", "libssl3", "curl", "gone"], run) == {
+        "openssh-server": "openssh", "libssl3": "openssl", "curl": "curl"}
+    assert calls[0][:4] == ["dpkg-query", "-W", "-f", "${Package} ${source:Package}\n"]
+    assert vulns.apt_sources([], run) == {}
+    assert len(calls) == 1
+
+
 def test_rpm_security_updates():
     assert vulns.split_nevra("openssl-libs-1:3.0.8-1.amzn2023.0.12.x86_64") == ("openssl-libs", "1:3.0.8-1.amzn2023.0.12")
     installed = vulns.parse_rpm_installed("openssl-libs 1:3.0.8-1.amzn2023.0.10\ncurl (none):7.76.1-26.el9\n")

@@ -1,6 +1,6 @@
 """app_vulns: vulnerabilities in application dependencies and container images (Trivy).
 
-Runs with the security update check (huluwa-vulns.timer, every 6 hours); each target is
+Runs with the security update check (kernelis-vulns.timer, every 6 hours); each target is
 scanned at most once a day, results are kept and re-emitted in between.
 
 Trivy runs in client / server mode: the vulnerability database lives only on titan
@@ -21,8 +21,8 @@ paths inside the target, no code) are sent to titan's VictoriaLogs (kind=pkg), s
 check new advisories (malicious packages, news) against them without rescanning (docs/intel.md).
 
 Config (farsight.json -> "trivy"):
-  {"enabled": true, "binary": "/opt/huluwa/bin/trivy", "server": "https://titan/trivy",
-   "token_file": "/etc/huluwa/ingest-token", "paths": ["/srv/app"], "git_state": ".../git_version.json",
+  {"enabled": true, "binary": "/opt/kernelis/bin/trivy", "server": "https://titan/trivy",
+   "token_file": "/etc/kernelis/ingest-token", "paths": ["/srv/app"], "git_state": ".../git_version.json",
    "ship_url": "https://titan/insert/jsonline", "asset_id": "i-0abc..."}
 """
 
@@ -55,7 +55,7 @@ ECOSYSTEMS = {
     "pub": "Pub", "hex": "Hex",
 }
 OS_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/usr/libexec/", "/lib/", "/lib64/",
-           "/usr/lib64/", "/snap/", "/opt/huluwa/", "/proc/", "/memfd:")
+           "/usr/lib64/", "/snap/", "/opt/kernelis/", "/opt/huluwa/", "/proc/", "/memfd:")
 NO_SCAN_DIRS = {"/", "/root", "/home", "/tmp", "/var/tmp", "/dev/shm", "/usr", "/usr/local", "/opt", "/srv", "/var"}
 # Do not start new Trivy work when free RAM is below max(256 MiB, 20% of MemTotal) — same rule on every host size.
 MEM_PRESSURE_MIN_KB = 256 * 1024
@@ -133,7 +133,7 @@ def running_images() -> list:
 def targets(cfg: dict, now: float, exes=None, images=None) -> list:
     """[(kind, target)]: dirs first, then program directories not inside them, then images."""
     dirs = sorted({os.path.realpath(p) for p in cfg.get("paths", []) if os.path.isdir(p)}
-                  | set(repo_dirs(cfg.get("git_state", "/var/lib/huluwa/state/git_version.json"), now)))
+                  | set(repo_dirs(cfg.get("git_state", "/var/lib/kernelis/state/git_version.json"), now)))
     bins = program_dirs(running_exes() if exes is None else exes, dirs)
     imgs = running_images() if images is None else images
     return [("dir", d) for d in dirs] + [("binary", b) for b in bins] + [("image", i) for i in imgs]
@@ -142,11 +142,11 @@ def targets(cfg: dict, now: float, exes=None, images=None) -> list:
 # ------------------------------------------------------------------ trivy
 def command(cfg: dict, kind: str, target: str) -> list:
     sub = "image" if kind == "image" else "rootfs" if kind == "binary" else "fs"
-    cmd = [cfg.get("binary", "/opt/huluwa/bin/trivy"), sub, "--server", cfg["server"], "--scanners", "vuln",
+    cmd = [cfg.get("binary", "/opt/kernelis/bin/trivy"), sub, "--server", cfg["server"], "--scanners", "vuln",
            "--format", "json", "--list-all-pkgs", "--quiet", "--timeout", "%ds" % TARGET_TIMEOUT,
-           # one file / layer at a time: slower, much lower memory peak (limits: huluwa-vulns.service)
+           # one file / layer at a time: slower, much lower memory peak (limits: kernelis-vulns.service)
            "--parallel", "1",
-           "--cache-dir", cfg.get("cache_dir", "/var/lib/huluwa/trivy-cache")]
+           "--cache-dir", cfg.get("cache_dir", "/var/lib/kernelis/trivy-cache")]
     if kind != "image":
         cmd += ["--pkg-types", "library"]  # the host's OS packages: vulns.py
     else:
@@ -195,7 +195,7 @@ def ship_inventory(cfg: dict, kind: str, target: str, pkgs: list, now: float) ->
     """One VictoriaLogs line per package (kind=pkg), the same gateway and token as error samples."""
     if not cfg.get("ship_url") or not pkgs:
         return
-    with open(cfg.get("token_file", "/etc/huluwa/ingest-token"), encoding="utf-8") as f:
+    with open(cfg.get("token_file", "/etc/kernelis/ingest-token"), encoding="utf-8") as f:
         token = f.read().strip()
     t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     url = cfg["ship_url"] + ("&" if "?" in cfg["ship_url"] else "?") + \
@@ -212,7 +212,7 @@ def ship_inventory(cfg: dict, kind: str, target: str, pkgs: list, now: float) ->
 
 
 def scan(cfg: dict, kind: str, target: str) -> dict:
-    with open(cfg.get("token_file", "/etc/huluwa/ingest-token"), encoding="utf-8") as f:
+    with open(cfg.get("token_file", "/etc/kernelis/ingest-token"), encoding="utf-8") as f:
         token = f.read().strip()
     env = dict(os.environ, TRIVY_TOKEN="Bearer " + token, TRIVY_TOKEN_HEADER="Authorization",
                TRIVY_SKIP_VERSION_CHECK="true", TRIVY_DISABLE_TELEMETRY="true", TRIVY_NO_PROGRESS="true")
@@ -257,7 +257,7 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, found=Non
     now = now or time.time()
     if not cfg.get("server"):
         return
-    if found is None and not os.path.exists(cfg.get("binary", "/opt/huluwa/bin/trivy")):
+    if found is None and not os.path.exists(cfg.get("binary", "/opt/kernelis/bin/trivy")):
         raise RuntimeError("trivy is not installed (re-run install.sh)")
     current = targets(cfg, now) if found is None else found
     results = state.setdefault("results", {})

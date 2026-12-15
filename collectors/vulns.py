@@ -1,6 +1,6 @@
 """vulns: pending security updates, OS security support, reboot needed.
 
-Runs every 6 hours from its own timer (huluwa-vulns.timer): package managers can take a while.
+Runs every 6 hours from its own timer (kernelis-vulns.timer): package managers can take a while.
 Uses the package manager's own security data, no external vulnerability database:
 
   Debian / Ubuntu     apt-get -s dist-upgrade: updates whose origin is a *-security suite (no CVE ids:
@@ -110,6 +110,21 @@ def parse_apt(text: str) -> list:
     return out
 
 
+def apt_sources(packages: list, run=None) -> dict:
+    """Binary package -> its source package (dpkg-query, local). Advisory databases (OSV's Ubuntu and
+    Debian records) are keyed by source package: openssh-server comes from openssh."""
+    if not packages:
+        return {}
+    run = run or _run
+    _, out = run(["dpkg-query", "-W", "-f", "${Package} ${source:Package}\n", *packages], timeout=60)
+    found = {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            found[parts[0].split(":")[0]] = parts[1]
+    return found
+
+
 def apt_metadata_age(now: float, root: str = "/") -> float | None:
     stamp = os.path.join(root, "var/lib/apt/periodic/update-success-stamp")
     files = [stamp] if os.path.exists(stamp) else glob.glob(os.path.join(root, "var/lib/apt/lists/*Release"))
@@ -122,7 +137,11 @@ def scan_apt(now: float) -> dict:
     if rc is None or rc != 0:
         raise RuntimeError("apt-get -s dist-upgrade failed")
     reboot = os.path.exists("/var/run/reboot-required")
-    return {"manager": "apt", "updates": parse_apt(out), "metadata_age": apt_metadata_age(now), "reboot": reboot}
+    updates = parse_apt(out)
+    sources = apt_sources([u["package"] for u in updates[:MAX_PACKAGES]])
+    for u in updates:
+        u["source"] = sources.get(u["package"], u["package"])
+    return {"manager": "apt", "updates": updates, "metadata_age": apt_metadata_age(now), "reboot": reboot}
 
 
 # ------------------------------------------------------------------ dnf / yum
@@ -263,6 +282,7 @@ def emit(metrics, rel: dict, result: dict | None, esm: bool, scanned: float) -> 
     for u in result["updates"][:MAX_PACKAGES]:
         metrics.add("huluwa_security_update", 1, "One pending security update.", package=u["package"],
                     installed=u["installed"], available=u["available"], severity=u["severity"],
+                    source=u.get("source", ""),
                     cves=",".join(u["cves"][:MAX_CVES_LABEL]) + (" +%d" % (len(u["cves"]) - MAX_CVES_LABEL)
                                                                    if len(u["cves"]) > MAX_CVES_LABEL else ""))
     if result.get("metadata_age") is not None:

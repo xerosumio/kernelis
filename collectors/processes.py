@@ -36,7 +36,7 @@ except ImportError:  # not Linux (tests)
 
 TOP = 10
 STICKY_S = 3600
-SERVICES = ["huluwa-beyla.service", "huluwa-vmagent.service", "node_exporter.service"]
+SERVICES = ["kernelis-beyla.service", "kernelis-vmagent.service", "kernelis-node-exporter.service"]
 INTERPRETER = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|node(?:js)?|deno|bun|java|ruby[\d.]*|perl[\d.]*|php[\d.]*|bash|sh|dash|zsh|dotnet|mono|Rscript)$")
 CONTAINER = re.compile(r"(?:docker[-/]|/docker/)([0-9a-f]{64}|[0-9a-f]{12})")
 
