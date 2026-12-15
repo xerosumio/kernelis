@@ -33,8 +33,21 @@
 #   all units share kernelis.slice (15% of RAM, 256 MB .. 3 GB; a quarter of the CPUs)
 # Files: /opt/kernelis (programs), /etc/kernelis (settings, token, manifest), /var/lib/kernelis (state and
 # buffer), system user "kernelis", commands kernelis-update and kernelis-preview in /usr/local/bin.
-# Servers installed before these names keep their directories and user (/opt/huluwa, /etc/huluwa,
-# /var/lib/huluwa, user huluwa: legacy names, see README); their old units are replaced on upgrade.
+# Servers installed under the agent's earlier name are moved to these directories and this user on
+# upgrade (token, buffer and state kept; see the legacy-names block below).
+#
+# What it collects (--profile recommended, the default; every switch is kept on re-runs):
+#   always         host metrics (node_exporter), installed packages and pending security updates, top
+#                  processes, git versions of deployed code, listening ports and other security checks
+#   --no-logs      error logs of the apps and system log lines (journald warning and worse, auth)
+#   --no-ssh       SSH logins (successes, failures, new sources, sudo); also no auth lines in the system log
+#   --no-containers  Docker containers (state, health, restarts, CPU / memory), container logs, proxy
+#                  containers' access logs and container image scans
+#   --no-http      API request statistics from proxy access logs (nginx, Apache, Traefik, Caddy, HAProxy ...)
+#   --no-trivy     vulnerabilities in app dependencies and container images (Trivy)
+#   --profile minimal   all five off at once: host metrics, packages and security updates (plus the
+#                  always-on checks above). --profile recommended turns them all back on; options given
+#                  with --profile apply on top of it (e.g. --profile minimal --ssh)
 #
 # The server's identity (asset_id) is its cloud instance ID, detected from the
 # cloud metadata service (AWS, Huawei Cloud, Alibaba Cloud). When none is found
@@ -72,7 +85,13 @@
 #   --log APP=GLOB         also watch these files for errors (repeatable). Not needed for systemd
 #                          services, Docker containers, pm2, or any log file a process keeps open:
 #                          those are found automatically
-#   --no-logs              do not watch error logs (and send no log lines)
+#   --profile P            minimal or recommended (the default): sets the switches below at once; the
+#                          switches given with it apply on top
+#   --no-logs              do not watch error logs (and send no log lines); --logs (or --log) turns it back on
+#   --no-ssh               no SSH login collection (and no auth / sshd / sudo lines); --ssh turns it back on
+#   --no-containers        no Docker / container collection (containers, their logs, proxy containers'
+#                          access logs, image scans); --containers turns it back on
+#   --no-http              no API statistics from proxy access logs; --http (or --http-log) turns it back on
 #   --no-security          no security checks (ports, processes, security files, security updates)
 #   --no-trivy             do not scan app dependencies and container images (Trivy); --trivy turns it back on
 #   --scan-path DIR        also scan this directory for vulnerable dependencies (repeatable). Git
@@ -96,10 +115,32 @@ set -euo pipefail
 UNITS="kernelis-update.timer kernelis-vulns.timer kernelis-collectors.timer kernelis-vmagent-buffer.timer kernelis-beyla-retry.timer \
 kernelis-update.service kernelis-vulns.service kernelis-collectors.service kernelis-vmagent-buffer.service kernelis-beyla-retry.service \
 kernelis-beyla.service kernelis-vmagent.service kernelis-node-exporter.service kernelis.slice"
-LEGACY_UNITS="huluwa-update.timer huluwa-vulns.timer huluwa-collectors.timer huluwa-vmagent-buffer.timer huluwa-beyla-retry.timer \
-huluwa-update.service huluwa-vulns.service huluwa-collectors.service huluwa-vmagent-buffer.service huluwa-beyla-retry.service \
-huluwa-beyla.service huluwa-vmagent.service node_exporter.service huluwa-agent.slice"
 UNIT_DIR=/etc/systemd/system
+# Where it lives (main's ROOT, ETC, VAR) and who runs vmagent.
+ROOT_DIR=/opt/kernelis ETC_DIR=/etc/kernelis VAR_DIR=/var/lib/kernelis USER_NAME=kernelis
+# Signed releases: the list of file hashes (served as <platform>/farsight/$RELEASE_LIST), its first line,
+# and the identity and namespace of its signature (sign-release.sh).
+RELEASE_LIST=kernelis-release.txt RELEASE_HEADER="kernelis-agent-release 1" RELEASE_ID=kernelis-release RELEASE_NS=kernelis-agent
+
+# BEGIN legacy-names ===============================================================================
+# Installs made under the agent's earlier name: its directories, user, units, the variable its
+# updaters set when they run this script, the prefix of its metrics files, the Description= of its
+# oldest units. This block is the only place they are written (publish-oss.sh refuses them anywhere
+# else); the code that uses them reads LEGACY_*. Such an install is moved to the directories above
+# (layout_decision, migrate_layout, switch_user; kernelis-update removes the links left behind).
+# The releases those updaters fetch are signed by sign-release.sh under the old names too.
+# Delete this block and every LEGACY_* use once no server reports an agent version older than the
+# release that added it and none reports axioryn_agent_legacy_layout (an install that could not be moved).
+LEGACY="hu""luwa"
+LEGACY_ROOT=/opt/$LEGACY LEGACY_ETC=/etc/$LEGACY LEGACY_VAR=/var/lib/$LEGACY LEGACY_USER=$LEGACY
+LEGACY_UNITS="$LEGACY-update.timer $LEGACY-vulns.timer $LEGACY-collectors.timer $LEGACY-vmagent-buffer.timer $LEGACY-beyla-retry.timer \
+$LEGACY-update.service $LEGACY-vulns.service $LEGACY-collectors.service $LEGACY-vmagent-buffer.service $LEGACY-beyla-retry.service \
+$LEGACY-beyla.service $LEGACY-vmagent.service node_exporter.service $LEGACY-agent.slice"
+LEGACY_BIN="$LEGACY-vmagent-buffer $LEGACY-update"
+LEGACY_DESC="$LEGACY farsight"
+LEGACY_AUTO_UPDATE=${LEGACY^^}_AUTO_UPDATE
+LEGACY_PROM=${LEGACY}_
+# END legacy-names =================================================================================
 
 # Everything runs inside main(): with `curl | bash` the whole script is read
 # before anything executes, so a cut-off download cannot run half a script.
@@ -125,26 +166,47 @@ main() {
   # Local ports, loopback only. Not 9100 / 8429 / 9400: those are where people run their own exporters.
   local NODE_EXPORTER_PORT=19100 VMAGENT_PORT=18429 BEYLA_PORT=19400
 
-  # Where it lives. Servers installed before the kernelis-* names keep their directories and user:
-  # the running updater, vmagent's disk buffer, the token and the collectors' state are there, and
-  # moving them during an unattended upgrade is riskier than the old names (README "Legacy names").
-  local ROOT=/opt/kernelis ETC=/etc/kernelis VAR=/var/lib/kernelis AGENT_USER=kernelis LEGACY_LAYOUT=""
-  if [ ! -e /etc/kernelis ] && { [ -f /etc/huluwa/install.conf ] || [ -x /opt/huluwa/bin/vmagent ]; }; then
-    ROOT=/opt/huluwa ETC=/etc/huluwa VAR=/var/lib/huluwa AGENT_USER=huluwa LEGACY_LAYOUT=1
-  fi
+  # Where it lives. An install made under the agent's earlier name is moved here on this run
+  # (LAYOUT=migrate; until then its files are where CUR_ROOT / CUR_ETC point and owned by FILE_USER),
+  # or, where moving it is not safe, used where it is (LAYOUT=keep ..., LEGACY_LAYOUT=1).
+  local ROOT=$ROOT_DIR ETC=$ETC_DIR VAR=$VAR_DIR AGENT_USER=$USER_NAME FILE_USER=$USER_NAME LEGACY_LAYOUT="" LAYOUT
+  LAYOUT=$(layout_decision)
+  local CUR_ROOT=$ROOT CUR_ETC=$ETC
+  case "$LAYOUT" in
+    migrate) CUR_ROOT=$LEGACY_ROOT CUR_ETC=$LEGACY_ETC ;;
+    keep*) ROOT=$LEGACY_ROOT ETC=$LEGACY_ETC VAR=$LEGACY_VAR AGENT_USER=$LEGACY_USER LEGACY_LAYOUT=1
+           CUR_ROOT=$ROOT CUR_ETC=$ETC ;;
+  esac
+  # who owns the files now: the earlier user until switch_user (also after a move that stopped half-way)
+  [ "$(stat -c %U "$CUR_ETC/ingest-token" 2>/dev/null)" = "$LEGACY_USER" ] && FILE_USER=$LEGACY_USER
+  [ -z "$LEGACY_LAYOUT" ] || FILE_USER=$AGENT_USER
   local CONF=$ETC/install.conf
   local COLLECTORS="run.py common.py masking.py bip39_english.txt git_version.py ssh_login.py local_backup.py http_access.py chain_rpc.py app_logs.py host_security.py firewall.py docker_containers.py processes.py vulns.py app_vulns.py detect_asset_id.sh"
-  # set by kernelis-update when it runs this script (HULUWA_AUTO_UPDATE: updaters of earlier versions)
-  local AUTO="${KERNELIS_AUTO_UPDATE:-${HULUWA_AUTO_UPDATE:-}}"
+  # set by kernelis-update when it runs this script (LEGACY_AUTO_UPDATE: by the updaters of earlier versions)
+  local AUTO="${KERNELIS_AUTO_UPDATE:-${!LEGACY_AUTO_UPDATE:-}}"
 
   # ---------------------------------------------------------- settings
   # Previous run's settings are the defaults, so a bare re-run upgrades in place.
   local TOKEN="" URL="" INGEST="" ASSET_ID="" SCRAPE="" BACKUPS="" SSH_ALLOW="" HTTP_LOGS="" API_PORTS="" NO_API="" LOG_FILES="" NO_LOGS="" NO_SECURITY="" NO_TRIVY="" SCAN_PATHS="" NO_AUTO_UPDATE=""
+  local NO_SSH="" NO_CONTAINERS="" NO_HTTP="" PROFILE=""
   local PROJECT="" ROLE="" ENV="" NAME="" APPS="" PROBE=""
   local conf_read=""
   # shellcheck disable=SC1090
-  [ -r "$CONF" ] && . "$CONF" && conf_read=1
+  [ -r "$CUR_ETC/install.conf" ] && . "$CUR_ETC/install.conf" && conf_read=1
   [ -n "$PLATFORM_URL" ] && URL=$PLATFORM_URL
+
+  # --profile first: it sets the collection switches at once, the options given with it apply on top
+  local a prev=""
+  for a in "$@"; do
+    if [ "$prev" = --profile ]; then
+      case "$a" in
+        minimal) PROFILE=minimal NO_LOGS=1 NO_SSH=1 NO_CONTAINERS=1 NO_HTTP=1 NO_TRIVY=1 ;;
+        recommended) PROFILE=recommended NO_LOGS="" NO_SSH="" NO_CONTAINERS="" NO_HTTP="" NO_TRIVY="" ;;
+        *) die "--profile wants minimal or recommended, got '$a'" ;;
+      esac
+    fi
+    prev=$a
+  done
 
   local mode=install full="" require_signed="" new_scrape=0 new_backups=0 new_http=0 new_api=0 new_logs=0 new_scan=0
   while [ $# -gt 0 ]; do
@@ -179,14 +241,22 @@ main() {
       --http-log)
         [ $new_http = 1 ] || { HTTP_LOGS=""; new_http=1; }
         [[ "$2" =~ ^[A-Za-z0-9_.-]+=/[^|[:space:]]+$ ]] || die "--http-log wants APP=/path/to/access.log, got '$2'"
-        HTTP_LOGS="$HTTP_LOGS|$2"; shift 2 ;;
+        HTTP_LOGS="$HTTP_LOGS|$2"; NO_HTTP=""; shift 2 ;;
       --log)
         [ $new_logs = 1 ] || { LOG_FILES=""; new_logs=1; }
         [[ "$2" =~ ^[A-Za-z0-9_.-]+=/[^|[:space:]]+$ ]] || die "--log wants APP=/path/or/glob*.log, got '$2'"
         LOG_FILES="$LOG_FILES|$2"; NO_LOGS=""; shift 2 ;;
       --no-logs) NO_LOGS=1; LOG_FILES=""; shift ;;
+      --logs) NO_LOGS=""; shift ;;
       --no-security) NO_SECURITY=1; shift ;;
       --no-trivy) NO_TRIVY=1; shift ;;
+      --no-ssh) NO_SSH=1; shift ;;
+      --ssh) NO_SSH=""; shift ;;
+      --no-containers) NO_CONTAINERS=1; shift ;;
+      --containers) NO_CONTAINERS=""; shift ;;
+      --no-http) NO_HTTP=1; shift ;;
+      --http) NO_HTTP=""; shift ;;
+      --profile) : "${2:?}"; shift 2 ;;  # applied above
       --no-auto-update) NO_AUTO_UPDATE=1; shift ;;
       --auto-update) NO_AUTO_UPDATE=""; shift ;;
       --trivy) NO_TRIVY=""; shift ;;
@@ -254,7 +324,7 @@ main() {
   trap "rm -rf '$tmp'" EXIT
 
   # The collectors, before anything is changed: from the checkout next to this script, or from the
-  # platform, checked against the signed release (release.txt: sha256 of every file, signed with the
+  # platform, checked against the signed release ($RELEASE_LIST: sha256 of every file, signed with the
   # pinned release key). --require-signed: stop unless they are exactly the signed release.
   local f
   get_collectors "$tmp"
@@ -268,6 +338,25 @@ main() {
   # What this run creates outside its own directories, for --uninstall ($ETC/manifest).
   local MANIFEST="" REMOVED="" KEPT=""
 
+  # ---------------------------------------------------------- earlier name: move the install here
+  # Renamed in place (same filesystem: token, vmagent's buffer, collector state and settings stay as
+  # they are), a link left at each old path for the updater of the earlier version that may be running
+  # this script (it writes its stamp there when this returns); kernelis-update removes the links on its
+  # next run. Files stay with the old user until switch_user, right before the units restart.
+  # Anything that fails puts everything back and the install goes on in the old directories.
+  case "$LAYOUT" in
+    migrate)
+      if migrate_layout; then
+        log "moved $LEGACY_ROOT, $LEGACY_ETC, $LEGACY_VAR to $ROOT, $ETC, $VAR (links at the old paths until the next update check)"
+        CUR_ROOT=$ROOT CUR_ETC=$ETC
+      else
+        log "warning: could not move the install from $LEGACY_ROOT: it stays there"
+        LAYOUT="keep (moving failed)" ROOT=$LEGACY_ROOT ETC=$LEGACY_ETC VAR=$LEGACY_VAR AGENT_USER=$LEGACY_USER FILE_USER=$LEGACY_USER LEGACY_LAYOUT=1
+        CUR_ROOT=$ROOT CUR_ETC=$ETC CONF=$LEGACY_ETC/install.conf
+      fi ;;
+    keep*) log "keeps its directories $ROOT, $ETC, $VAR and user $AGENT_USER: ${LAYOUT#keep }" ;;
+  esac
+
   # ---------------------------------------------------------- layout
   if ! id "$AGENT_USER" >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "$AGENT_USER"
@@ -275,9 +364,9 @@ main() {
   fi
   [ -n "$LEGACY_LAYOUT" ] && track user "$AGENT_USER" # created by an earlier version of this script
   install -d -m 0755 "$ROOT/bin" "$ROOT/farsight" "$VAR" "$VAR/textfile"
-  install -d -m 0750 -g "$AGENT_USER" "$ETC"
+  install -d -m 0750 -g "$FILE_USER" "$ETC"
   install -d -m 0700 "$VAR/state"
-  install -d -m 0700 -o "$AGENT_USER" -g "$AGENT_USER" "$VAR/vmagent"
+  install -d -m 0700 -o "$FILE_USER" -g "$FILE_USER" "$VAR/vmagent"
   track dir "$ROOT"; track dir "$ETC"; track dir "$VAR"
 
   # ---------------------------------------------------------- collectors
@@ -291,6 +380,8 @@ main() {
   AGENT_VERSION=$(cd "$ROOT/farsight" && cat $COLLECTORS | sha256sum | cut -c1-12)
   log "agent version $AGENT_VERSION"
   log "collectors installed"
+  # the earlier collectors' metrics files: node_exporter would send both (again after the first run, below)
+  rm -f "$VAR/textfile/$LEGACY_PROM"*.prom
 
   # ---------------------------------------------------------- identity
   if [ -z "$ASSET_ID" ]; then
@@ -339,7 +430,7 @@ main() {
   # got it automatically before loses it on its next update; --api auto brings it back.
   local api="" api_auto="" api_named="" p
   if [ -z "$API_PORTS" ]; then
-    { [ -f "$UNIT_DIR/kernelis-beyla.service" ] || [ -f "$UNIT_DIR/huluwa-beyla.service" ]; } \
+    { [ -f "$UNIT_DIR/kernelis-beyla.service" ] || [ -f "$UNIT_DIR/$LEGACY-beyla.service" ]; } \
       && log "API statistics by eBPF (Beyla) is now off unless asked for: removing it (turn it on with --api auto or --api PORT)"
   elif [ -z "$NO_API" ]; then
     local kmaj kmin
@@ -394,7 +485,7 @@ main() {
   # ---------------------------------------------------------- config
   umask 027
   printf '%s' "$TOKEN" >"$ETC/ingest-token"
-  chown "$AGENT_USER:$AGENT_USER" "$ETC/ingest-token"
+  chown "$FILE_USER:$FILE_USER" "$ETC/ingest-token"
   chmod 0600 "$ETC/ingest-token"
 
   {
@@ -417,10 +508,10 @@ main() {
       echo "      - targets: [\"${t#*=}\"]"
     done
   } >"$ETC/vmagent.yml"
-  chgrp "$AGENT_USER" "$ETC/vmagent.yml"
+  chgrp "$FILE_USER" "$ETC/vmagent.yml"
   chmod 0640 "$ETC/vmagent.yml"
 
-  farsight_json "$VAR" "$ETC" "$ASSET_ID" "$AGENT_VERSION" "$trivy" >"$ETC/farsight.json"
+  farsight_json "$VAR" "$ETC" "$ASSET_ID" "$AGENT_VERSION" "$trivy" "$LEGACY_LAYOUT" >"$ETC/farsight.json"
   chmod 0640 "$ETC/farsight.json"
 
   # Settings for the next run (root only).
@@ -428,12 +519,21 @@ main() {
     printf 'TOKEN=%q\nURL=%q\nINGEST=%q\nASSET_ID=%q\n' "$TOKEN" "$URL" "$INGEST" "$ASSET_ID"
     printf 'SCRAPE=%q\nBACKUPS=%q\nSSH_ALLOW=%q\nHTTP_LOGS=%q\nAPI_PORTS=%q\nNO_API=%q\n' "$SCRAPE" "$BACKUPS" "$SSH_ALLOW" "$HTTP_LOGS" "$API_PORTS" "$NO_API"
     printf 'LOG_FILES=%q\nNO_LOGS=%q\nNO_SECURITY=%q\nNO_TRIVY=%q\nSCAN_PATHS=%q\nNO_AUTO_UPDATE=%q\n' "$LOG_FILES" "$NO_LOGS" "$NO_SECURITY" "$NO_TRIVY" "$SCAN_PATHS" "$NO_AUTO_UPDATE"
+    printf 'PROFILE=%q\nNO_SSH=%q\nNO_CONTAINERS=%q\nNO_HTTP=%q\n' "$PROFILE" "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP"
     printf 'PROJECT=%q\nROLE=%q\nENV=%q\nNAME=%q\nAPPS=%q\nPROBE=%q\n' "$PROJECT" "$ROLE" "$ENV" "$NAME" "$APPS" "$PROBE"
   } >"$CONF"
   chmod 0600 "$CONF"
   umask 022
 
   # ---------------------------------------------------------- systemd
+  # A moved install (this run, or one that stopped half-way): files of the earlier user go to the
+  # agent's user now, right before the units restart with it.
+  if [ -z "$LEGACY_LAYOUT" ] && id "$LEGACY_USER" >/dev/null 2>&1; then
+    FILE_USER=$LEGACY_USER
+    switch_user
+  fi
+  FILE_USER=$AGENT_USER
+
   # One cgroup envelope for every agent unit (kernelis.slice): limits scale with this host (re-run
   # install after RAM changes); see limits() for the numbers.
   write_unit kernelis.slice <<EOF
@@ -760,7 +860,7 @@ EOF
       keysrc=$tmp/release.pub keyfrom=$URL/farsight/release.pub
     fi
     if [ -n "$keysrc" ]; then
-      if grep -q '^huluwa-release namespaces="huluwa-agent" ssh-ed25519 ' "$keysrc" && [ "$(key_fp "$keysrc")" = "$RELEASE_KEY_FP" ]; then
+      if [ "$(key_fp "$keysrc")" = "$RELEASE_KEY_FP" ]; then
         install -m 0644 "$keysrc" "$ETC/release.pub"
         log "release key $RELEASE_KEY_FP (the fingerprint pinned in this script)"
       else
@@ -768,6 +868,8 @@ EOF
       fi
     fi
   fi
+  # the stored key in the form this version uses (same key; earlier versions stored it under other names)
+  normalize_release_pub "$ETC/release.pub"
   if [ -s "$ETC/release.pub" ] && [ "$(key_fp "$ETC/release.pub")" != "$RELEASE_KEY_FP" ]; then
     if [ -z "$AUTO" ]; then
       rm -f "$ETC/release.pub"
@@ -783,36 +885,72 @@ EOF
 # (kernelis-update.timer, once a day).
 #   kernelis-update            check, upgrade if needed
 #   kernelis-update --stamp    only record the release the platform serves now (install.sh calls this)
+#   kernelis-update --cleanup  only finish moving an install from its earlier directories (install.sh calls this)
 set -euo pipefail
 ETC=__ETC__ VAR=__VAR__
 PINNED=__FP__
-# Signing identity and namespace: legacy names, kept so that every agent already installed keeps
-# verifying releases (they are in each server's release.pub and in every signature).
-NS=huluwa-agent ID=huluwa-release
+# the release list, its first line, the signature's identity and namespace (sign-release.sh)
+LIST=__LIST__ HEADER="__HEADER__" ID=__ID__ NS=__NS__
+UNIT_DIR=/etc/systemd/system
 log() { echo "kernelis-update: $*" >&2; }
+
+link_target() { [ -L "$1" ] && readlink "$1"; }  # PATH -> where the link points (nothing if not a link)
+
+# Finish moving an install made under the agent's earlier name. install.sh listed what it left behind
+# ($VAR/state/legacy-cleanup): "link OLD NEW" (a link at the old path, for the updater that ran it) and
+# "user OLD" (the old system user). A link goes once no unit file uses its path, the user once nothing
+# runs as it; what cannot go yet is tried again on the next run.
+legacy_cleanup() {
+  local f=$VAR/state/legacy-cleanup kind a b left=""
+  [ -s "$f" ] || return 0
+  while read -r kind a b; do
+    case "$kind" in
+      link)
+        [ "$(link_target "$a" || true)" = "$b" ] || continue
+        if grep -qsF "$a/" "$UNIT_DIR"/*.service "$UNIT_DIR"/*.timer; then left+="$kind $a $b"$'\n'; continue; fi
+        if rm -f "$a"; then log "removed $a (a link to $b, left by the move)"; else left+="$kind $a $b"$'\n'; fi ;;
+      user)
+        id "$a" >/dev/null 2>&1 || continue
+        if ps -o pid= -u "$a" 2>/dev/null | grep -q .; then left+="$kind $a"$'\n'; continue; fi
+        if userdel "$a" 2>/dev/null; then log "removed user $a (files moved to the agent's user)"; else left+="$kind $a"$'\n'; fi ;;
+    esac
+  done <"$f"
+  if [ -n "$left" ]; then printf '%s' "$left" >"$f"; else rm -f "$f"; fi
+}
+
+if [ "${1:-}" = "--cleanup" ]; then
+  exec 9>"$VAR/state/update.lock"
+  flock -n 9 || exit 0  # an update is running (perhaps the earlier updater): the next run cleans up
+  legacy_cleanup
+  exit 0
+fi
 URL=""
 # shellcheck disable=SC1091
 . "$ETC/install.conf"
 log "checking for a signed release"
 [ -n "$URL" ] || { log "no platform URL in $ETC/install.conf (installed from a checkout?): nothing to do"; exit 0; }
+exec 9>"$VAR/state/update.lock"
+flock -n 9 || { log "another update is running"; exit 0; }
+legacy_cleanup
 [ -s "$ETC/release.pub" ] || { log "no release key ($ETC/release.pub): automatic updates need a signed release; re-run install.sh by hand once one is published"; exit 0; }
-fp=$(python3 -c 'import base64, hashlib, sys; p = open(sys.argv[1]).read().split(); k = p[p.index("ssh-ed25519") + 1]; print("SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(k)).digest()).decode().rstrip("="))' "$ETC/release.pub" 2>/dev/null || echo invalid)
+key=$(awk '{for (i = 1; i < NF; i++) if ($i == "ssh-ed25519") {print $(i + 1); exit}}' "$ETC/release.pub")
+fp=$(python3 -c 'import base64, hashlib, sys; print("SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(sys.argv[1])).digest()).decode().rstrip("="))' "$key" 2>/dev/null || echo invalid)
 [ "$fp" = "$PINNED" ] || { log "WARNING: $ETC/release.pub ($fp) is not the pinned release key ($PINNED); not upgrading"; exit 1; }
 case "$(ssh-keygen -Y verify 2>&1 || true)" in
   *"nknown option"*|*"llegal option"*) log "ssh-keygen here cannot verify signatures (OpenSSH 8.1+ needed): no automatic updates"; exit 1 ;;
 esac
-exec 9>"$VAR/state/update.lock"
-flock -n 9 || { log "another update is running"; exit 0; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# who may sign: the pinned key, under this version's identity and namespace
+printf '%s namespaces="%s" ssh-ed25519 %s\n' "$ID" "$NS" "$key" >"$tmp/allowed_signers"
 get() { curl -fsS --retry 3 --connect-timeout 10 --max-time 120 -o "$2" "$1"; }
-get "$URL/farsight/release.txt" "$tmp/release.txt"
-get "$URL/farsight/release.txt.sig" "$tmp/release.txt.sig"
-if ! ssh-keygen -Y verify -f "$ETC/release.pub" -I "$ID" -n "$NS" -s "$tmp/release.txt.sig" <"$tmp/release.txt" >/dev/null 2>&1; then
+get "$URL/farsight/$LIST" "$tmp/release.txt"
+get "$URL/farsight/$LIST.sig" "$tmp/release.txt.sig"
+if ! ssh-keygen -Y verify -f "$tmp/allowed_signers" -I "$ID" -n "$NS" -s "$tmp/release.txt.sig" <"$tmp/release.txt" >/dev/null 2>&1; then
   log "WARNING: the release the platform serves is not signed with the release key; not installing it"
   exit 1
 fi
-[ "$(head -n 1 "$tmp/release.txt")" = "huluwa-agent-release 1" ] || { log "unknown release format"; exit 1; }
+[ "$(head -n 1 "$tmp/release.txt")" = "$HEADER" ] || { log "unknown release format"; exit 1; }
 want=$(sha256sum <"$tmp/release.txt" | cut -c1-16)
 if [ "${1:-}" = "--stamp" ]; then
   echo "$want" >"$VAR/state/update-stamp"
@@ -824,13 +962,13 @@ mkdir "$tmp/collectors"
 while read -r sum name; do
   case "$name" in
     install.sh) dest=$tmp/install.sh ;;
-    */*|.*|"") log "bad file name in release.txt: $name"; exit 1 ;;
+    */*|.*|"") log "bad file name in $LIST: $name"; exit 1 ;;
     *) dest=$tmp/collectors/$name ;;
   esac
   get "$URL/farsight/$name" "$dest"
   [ "$(sha256sum <"$dest" | cut -c1-64)" = "$sum" ] || { log "WARNING: $name from the platform does not match the signed release; not installing"; exit 1; }
 done < <(tail -n +2 "$tmp/release.txt")
-[ -s "$tmp/install.sh" ] || { log "release.txt lists no install.sh"; exit 1; }
+[ -s "$tmp/install.sh" ] || { log "$LIST lists no install.sh"; exit 1; }
 log "new signed release ($want), upgrading"
 if KERNELIS_AUTO_UPDATE=1 bash "$tmp/install.sh" --url "$URL"; then
   echo "$want" >"$VAR/state/update-stamp"
@@ -840,7 +978,7 @@ else
   exit 1
 fi
 UPD
-  sed -i "s|__ETC__|$ETC|; s|__VAR__|$VAR|; s|__FP__|$RELEASE_KEY_FP|" "$ROOT/bin/kernelis-update.new"
+  sed -i "s|__ETC__|$ETC|; s|__VAR__|$VAR|; s|__FP__|$RELEASE_KEY_FP|; s|__LIST__|$RELEASE_LIST|; s|__HEADER__|$RELEASE_HEADER|; s|__ID__|$RELEASE_ID|; s|__NS__|$RELEASE_NS|" "$ROOT/bin/kernelis-update.new"
   chmod 0755 "$ROOT/bin/kernelis-update.new"
   mv -f "$ROOT/bin/kernelis-update.new" "$ROOT/bin/kernelis-update"
 
@@ -900,13 +1038,12 @@ WantedBy=timers.target
 EOF
 
   # ---------------------------------------------------------- earlier versions
-  # Units of earlier versions (huluwa-*, node_exporter.service) are stopped and deleted if this
-  # installer wrote them; a unit of the same name that is not ours (your own node_exporter.service)
+  # Units of earlier versions (LEGACY_UNITS) are stopped and deleted if this installer wrote them; a unit of the same name that is not ours (your own node_exporter.service)
   # is left exactly as it is. Then there is one node_exporter of ours, on 127.0.0.1:19100.
   systemctl daemon-reload
   REMOVED="" KEPT=""
   remove_units $LEGACY_UNITS
-  rm -f "$ROOT/bin/huluwa-vmagent-buffer" "$ROOT/bin/huluwa-update"
+  for f in $LEGACY_BIN; do rm -f "$ROOT/bin/$f"; done
   systemctl daemon-reload
   [ -z "$REMOVED" ] || log "replaced units of an earlier version: $(echo $REMOVED | sed "s|$UNIT_DIR/||g")"
   printf '%s' "$KEPT" | awk 'NF {print "kernelis: left alone: " $0}' >&2
@@ -938,6 +1075,9 @@ EOF
   fi
   write_manifest
   /usr/bin/python3 "$ROOT/farsight/run.py" -c "$ETC/farsight.json" || log "warning: first collector run failed (see above)"
+  rm -f "$VAR/textfile/$LEGACY_PROM"*.prom
+  # run by hand, not by an updater: the links a move left behind can go now (if no update is running)
+  [ -n "$AUTO" ] || "$ROOT/bin/kernelis-update" --cleanup || true
 
   # ---------------------------------------------------------- check
   log "waiting for the first push to $INGEST ..."
@@ -1010,12 +1150,14 @@ limits() {  # [beyla?]
   return 0
 }
 
-# farsight.json, the collectors' settings: VAR ETC ASSET_ID AGENT_VERSION TRIVY
+# farsight.json, the collectors' settings: VAR ETC ASSET_ID AGENT_VERSION TRIVY LEGACY_LAYOUT
 farsight_json() {
-  python3 - "$1" "$SSH_ALLOW" "$BACKUPS" "$HTTP_LOGS" "$LOG_FILES" "$NO_LOGS" "$INGEST" "$2" "$3" "$4" "$PROJECT" "$ROLE" "$ENV" "$NAME" "$APPS" "$PROBE" "$NO_SECURITY" "$5" "$SCAN_PATHS" "$ROOT" <<'PY'
+  python3 - "$1" "$SSH_ALLOW" "$BACKUPS" "$HTTP_LOGS" "$LOG_FILES" "$NO_LOGS" "$INGEST" "$2" "$3" "$4" "$PROJECT" "$ROLE" "$ENV" "$NAME" "$APPS" "$PROBE" "$NO_SECURITY" "$5" "$SCAN_PATHS" "$ROOT" \
+    "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP" "$6" <<'PY'
 import json, re, sys
 var, allow, backups, http_logs, log_files, no_logs, ingest, etc, asset_id, agent_version = sys.argv[1:11]
 project, role, env, name, apps, probe, no_security, trivy, scan_paths, root = sys.argv[11:21]
+no_ssh, no_containers, no_http, legacy_layout = sys.argv[21:25]
 logs = [dict(zip(("app", "path"), x.split("=", 1))) for x in filter(None, http_logs.split("|"))]
 local = []
 for item in filter(None, backups.split("|")):
@@ -1030,10 +1172,11 @@ print(json.dumps({
     "git": {"enabled": True, "from_processes": True,
             "scan_roots": ["/opt", "/srv", "/home", "/var/www", "/root"],
             "scan_depth": 4, "repos": [], "exclude": []},
-    "ssh": {"enabled": True, "trust_private": True,
+    "ssh": {"enabled": not no_ssh, "trust_private": True,
             "allow_cidrs": [c.strip() for c in allow.split(",") if c.strip()]},
     "local_backup": {"enabled": bool(local), "backups": local},
-    "http": {"enabled": True, "logs": logs},
+    # API requests from proxy access logs (--no-http); proxy containers' logs only with containers on
+    "http": {"enabled": not no_http, "logs": logs, "docker": not no_containers},
     "chain": {"enabled": True, "urls": ["http://127.0.0.1:9944", "http://127.0.0.1:9933"]},
     # error samples go to the platform's VictoriaLogs, same gateway and token as the metrics
     "logs": {"enabled": not no_logs,
@@ -1041,12 +1184,14 @@ print(json.dumps({
              "ship_url": re.sub(r"/api/v1/write$", "/insert/jsonline", ingest),
              "token_file": etc + "/ingest-token", "asset_id": asset_id,
              # system logs (journald warning and worse, auth) for the web UI's log search
-             "system": True},
+             "system": True,
+             # --no-containers: no container logs; --no-ssh: no auth / sshd / sudo lines
+             "docker": not no_containers, "auth": not no_ssh},
     # listening ports, suspicious processes, security files (every minute); security updates
     # (vulns: every 6 hours, kernelis-vulns.timer)
     "security": {"enabled": not no_security},
     # Docker containers: state, health, restarts, CPU / memory (read-only Docker API; nothing without Docker)
-    "docker": {"enabled": True},
+    "docker": {"enabled": not no_containers},
     # top processes by CPU / memory / disk (from /proc), and the agent's own services
     "processes": {"enabled": True},
     # app dependencies and container images, once a day (kernelis-vulns.timer). The database is on
@@ -1056,7 +1201,10 @@ print(json.dumps({
               "token_file": etc + "/ingest-token", "cache_dir": var + "/trivy-cache",
               "git_state": var + "/state/git_version.json",
               "ship_url": re.sub(r"/api/v1/write$", "/insert/jsonline", ingest), "asset_id": asset_id,
-              "paths": [p for p in scan_paths.split("|") if p]},
+              "paths": [p for p in scan_paths.split("|") if p], "agent_root": root,
+              "images": not no_containers},
+    # still in the directories of the agent's earlier name (could not be moved): reported, see install.sh
+    "legacy_layout": bool(legacy_layout),
 }, indent=2))
 PY
 }
@@ -1089,14 +1237,91 @@ write_manifest() {
   mv -f "$ETC/manifest.new" "$ETC/manifest"
 }
 
-# Was this unit file written by this installer (any version)? Ours say Kernelis (or "huluwa farsight",
+# ------------------------------------------------------------------ an install under the earlier name
+# What to do with an install made under the agent's earlier name (LEGACY_* paths). Prints
+#   new        none there (or already moved, or the kernelis directories exist): use the kernelis ones
+#   migrate    there, and each of its directories can be renamed to the kernelis one: an atomic rename
+#              on the same filesystem, nothing in the way, not a mount point or a link
+#   keep WHY   there, but not safely movable: it stays where it is, under its old names
+layout_decision() {
+  local o n po pn
+  if [ -e "$ETC_DIR" ] || [ -L "$LEGACY_ETC" ] || { [ ! -f "$LEGACY_ETC/install.conf" ] && [ ! -x "$LEGACY_ROOT/bin/vmagent" ]; }; then
+    echo new; return
+  fi
+  for o in "$LEGACY_ROOT=$ROOT_DIR" "$LEGACY_ETC=$ETC_DIR" "$LEGACY_VAR=$VAR_DIR"; do
+    n=${o#*=} o=${o%%=*}
+    [ -e "$o" ] || [ -L "$o" ] || continue
+    if [ -L "$o" ]; then echo "keep $o is a symbolic link"; return; fi
+    if [ ! -d "$o" ]; then echo "keep $o is not a directory"; return; fi
+    if [ -e "$n" ] || [ -L "$n" ]; then echo "keep $n already exists"; return; fi
+    po=$(stat -c %d "$(dirname "$o")" 2>/dev/null || true) pn=$(stat -c %d "$(dirname "$n")" 2>/dev/null || true)
+    if [ -z "$po" ] || [ -z "$pn" ]; then echo "keep cannot check the filesystems of $o and $n"; return; fi
+    if [ "$(stat -c %d "$o")" != "$po" ]; then echo "keep $o is a mount point"; return; fi
+    if [ "$po" != "$pn" ]; then echo "keep $o and $n are on different filesystems"; return; fi
+  done
+  echo migrate
+}
+
+compat_link() { ln -s "$1" "$2"; }  # NEW OLD: the old path keeps working (for the updater running this)
+
+# Rename the earlier directories to the kernelis ones, a link left at each old path, and list the
+# links in $VAR_DIR/state/legacy-cleanup for kernelis-update. All or nothing: a failure puts back
+# what was moved and returns 1. Settings, token, vmagent's buffer and the collectors' state move along.
+migrate_layout() {
+  local o n done_="" m
+  for o in "$LEGACY_ROOT=$ROOT_DIR" "$LEGACY_ETC=$ETC_DIR" "$LEGACY_VAR=$VAR_DIR"; do
+    n=${o#*=} o=${o%%=*}
+    [ -d "$o" ] || continue
+    if mv "$o" "$n" 2>/dev/null; then
+      if compat_link "$n" "$o"; then done_="$o=$n $done_"; continue; fi
+      mv "$n" "$o" 2>/dev/null || true
+    fi
+    for m in $done_; do rm -f "${m%%=*}" && mv "${m#*=}" "${m%%=*}"; done
+    return 1
+  done
+  mkdir -p "$VAR_DIR/state"
+  for m in $done_; do echo "link ${m%%=*} ${m#*=}"; done >>"$VAR_DIR/state/legacy-cleanup"
+  # --uninstall finds the new directories by themselves; entries for the old paths would point at the links
+  if [ -f "$ETC_DIR/manifest" ]; then
+    grep -vxF -e "dir $LEGACY_ROOT" -e "dir $LEGACY_ETC" -e "dir $LEGACY_VAR" -e "user $LEGACY_USER" "$ETC_DIR/manifest" >"$ETC_DIR/manifest.new" || true
+    mv -f "$ETC_DIR/manifest.new" "$ETC_DIR/manifest"
+  fi
+  return 0
+}
+
+# A moved install's files, owned by the earlier user, to the agent's user (main: FILE_USER -> AGENT_USER).
+# The earlier user, if this installer made it (a system user without a login shell), is removed by
+# kernelis-update once nothing runs as it (vmagent restarts with the new user right after this).
+switch_user() {
+  find "$ROOT" "$ETC" "$VAR" -xdev -user "$FILE_USER" -exec chown -h "$AGENT_USER" {} + \
+    || log "warning: some files of user $FILE_USER could not be given to $AGENT_USER"
+  find "$ROOT" "$ETC" "$VAR" -xdev -group "$FILE_USER" -exec chgrp -h "$AGENT_USER" {} + \
+    || log "warning: some files of group $FILE_USER could not be given to $AGENT_USER"
+  log "files of user $FILE_USER now belong to $AGENT_USER"
+  case "$(getent passwd "$FILE_USER" | cut -d: -f7)" in */nologin|*/false) ;; *) return 0 ;; esac
+  [ "$(id -u "$FILE_USER")" -lt 1000 ] || return 0
+  grep -qsx "user $FILE_USER" "$VAR/state/legacy-cleanup" || echo "user $FILE_USER" >>"$VAR/state/legacy-cleanup"
+}
+
+# release.pub in the form this version writes (RELEASE_ID, RELEASE_NS) if it holds the pinned key:
+# only the names in front of the key change, so what is trusted stays exactly the same.
+normalize_release_pub() {  # FILE
+  local k line
+  [ -s "$1" ] && [ "$(key_fp "$1")" = "$RELEASE_KEY_FP" ] || return 0
+  k=$(awk '{for (i = 1; i < NF; i++) if ($i == "ssh-ed25519") {print $(i + 1); exit}}' "$1")
+  line=$(printf '%s namespaces="%s" ssh-ed25519 %s' "$RELEASE_ID" "$RELEASE_NS" "$k")
+  [ "$(cat "$1")" = "$line" ] && return 0
+  printf '%s\n' "$line" >"$1.new" && chmod 0644 "$1.new" && mv -f "$1.new" "$1"
+}
+
+# Was this unit file written by this installer (any version)? Ours say Kernelis (or LEGACY_DESC,
 # the oldest versions) in Description, or start a program from our directories; a timer is ours when
 # the service it starts is. Anything else (your own node_exporter.service) is never touched.
 unit_is_ours() {
   local f=$1
   [ -f "$f" ] || return 1
-  grep -qE '^Description=.*(Kernelis|huluwa farsight)' "$f" && return 0
-  grep -qE '^ExecStart=.*(/opt/kernelis/|/opt/huluwa/)' "$f" && return 0
+  grep -qE "^Description=.*(Kernelis|$LEGACY_DESC)" "$f" && return 0
+  grep -qE "^ExecStart=.*($ROOT_DIR/|$LEGACY_ROOT/)" "$f" && return 0
   case "$f" in *.timer) unit_is_ours "${f%.timer}.service" && return 0 ;; esac
   return 1
 }
@@ -1128,7 +1353,7 @@ remove_units() {
 do_uninstall() {
   local MANIFEST="" REMOVED="" KEPT="" m units="" d u l t ours
   local manifests=""
-  for m in /etc/kernelis/manifest /etc/huluwa/manifest; do
+  for m in "$ETC_DIR/manifest" "$LEGACY_ETC/manifest"; do
     [ -r "$m" ] || continue
     manifests="$manifests $m"
     units="$units $(awk '$1 == "unit" {print $2}' "$m")"
@@ -1141,10 +1366,14 @@ do_uninstall() {
   for l in /usr/local/bin/kernelis-update /usr/local/bin/kernelis-preview; do
     [ -L "$l" ] || continue
     t=$(readlink "$l")
-    case "$t" in /opt/kernelis/*|/opt/huluwa/*) rm -f "$l"; REMOVED+="$l"$'\n' ;; *) KEPT+="$l (points to $t)"$'\n' ;; esac
+    case "$t" in "$ROOT_DIR"/*|"$LEGACY_ROOT"/*) rm -f "$l"; REMOVED+="$l"$'\n' ;; *) KEPT+="$l (points to $t)"$'\n' ;; esac
   done
-  for d in /opt/kernelis /etc/kernelis /var/lib/kernelis /opt/huluwa /etc/huluwa /var/lib/huluwa; do
-    [ -d "$d" ] || continue
+  # links an install moved from the earlier directories left at the old paths (until kernelis-update removed them)
+  for d in "$LEGACY_ROOT=$ROOT_DIR" "$LEGACY_ETC=$ETC_DIR" "$LEGACY_VAR=$VAR_DIR"; do
+    if [ -L "${d%%=*}" ] && [ "$(readlink "${d%%=*}")" = "${d#*=}" ]; then rm -f "${d%%=*}"; REMOVED+="${d%%=*} (link)"$'\n'; fi
+  done
+  for d in "$ROOT_DIR" "$ETC_DIR" "$VAR_DIR" "$LEGACY_ROOT" "$LEGACY_ETC" "$LEGACY_VAR"; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
     ours=""
     # shellcheck disable=SC2086
     { [ -n "$manifests" ] && grep -qx "dir $d" $manifests; } && ours=1
@@ -1153,7 +1382,7 @@ do_uninstall() {
     done
     if [ -n "$ours" ]; then rm -rf "$d"; REMOVED+="$d/"$'\n'; else KEPT+="$d (does not look like Kernelis's)"$'\n'; fi
   done
-  for u in kernelis huluwa; do
+  for u in "$USER_NAME" "$LEGACY_USER"; do
     id "$u" >/dev/null 2>&1 || continue
     ours=""
     # shellcheck disable=SC2086
@@ -1192,16 +1421,17 @@ signed_release() {
   if ! command -v ssh-keygen >/dev/null || case "$(ssh-keygen -Y verify 2>&1 || true)" in *"nknown option"*|*"llegal option"*) true ;; *) false ;; esac; then
     log "no ssh-keygen with -Y (OpenSSH 8.1+): cannot check signatures"; return 1
   fi
-  for f in release.txt release.txt.sig release.pub; do
+  for f in "$RELEASE_LIST" "$RELEASE_LIST.sig" release.pub; do
     curl -fsS --retry 2 --connect-timeout 10 -o "$d/$f" "$URL/farsight/$f" 2>/dev/null || { log "no $f at $URL/farsight/"; return 1; }
   done
   [ "$(key_fp "$d/release.pub")" = "$RELEASE_KEY_FP" ] || { log "the release key the platform serves is not the pinned one ($RELEASE_KEY_FP)"; return 1; }
-  # identity and namespace: legacy names, in every signature (sign-release.sh)
-  ssh-keygen -Y verify -f "$d/release.pub" -I huluwa-release -n huluwa-agent -s "$d/release.txt.sig" <"$d/release.txt" >/dev/null 2>&1 \
-    || { log "release.txt is not signed with the release key"; return 1; }
+  normalize_release_pub "$d/release.pub"
+  ssh-keygen -Y verify -f "$d/release.pub" -I "$RELEASE_ID" -n "$RELEASE_NS" -s "$d/$RELEASE_LIST.sig" <"$d/$RELEASE_LIST" >/dev/null 2>&1 \
+    || { log "$RELEASE_LIST is not signed with the release key"; return 1; }
+  [ "$(head -n 1 "$d/$RELEASE_LIST")" = "$RELEASE_HEADER" ] || { log "$RELEASE_LIST: unknown release format"; return 1; }
   for f in $COLLECTORS; do
     sum=$(sha256sum <"$1/$f" | cut -c1-64)
-    grep -qx "$sum $f" "$d/release.txt" || { log "$f is not the one in the signed release"; return 1; }
+    grep -qx "$sum $f" "$d/$RELEASE_LIST" || { log "$f is not the one in the signed release"; return 1; }
   done
 }
 
@@ -1227,10 +1457,10 @@ preflight() {
   if command -v curl >/dev/null; then pf ok "curl"; else pf FAIL "curl is required"; fi
   if [ "${mem_mb:-0}" -ge 1024 ]; then pf ok "memory: $mem_mb MB; the agent may use at most $agent_mem_mb MB of it"
   else pf warn "memory: $mem_mb MB; the agent's ceiling is $agent_mem_mb MB (its minimum)"; fi
-  "$ROOT/bin/node_exporter" --version 2>&1 | grep -q "version $NODE_EXPORTER_VERSION " || downloads="$downloads node_exporter"
-  "$ROOT/bin/vmagent" -version 2>&1 | grep -q -- "-$VM_VERSION-" || downloads="$downloads vmagent"
-  [ -z "$trivy" ] || [ "$(cat "$ROOT/bin/.trivy-version" 2>/dev/null)" = "$TRIVY_VERSION" ] || downloads="$downloads trivy"
-  [ -z "$want_api" ] || [ "$(cat "$ROOT/bin/.beyla-version" 2>/dev/null)" = "$BEYLA_VERSION" ] || downloads="$downloads beyla"
+  "$CUR_ROOT/bin/node_exporter" --version 2>&1 | grep -q "version $NODE_EXPORTER_VERSION " || downloads="$downloads node_exporter"
+  "$CUR_ROOT/bin/vmagent" -version 2>&1 | grep -q -- "-$VM_VERSION-" || downloads="$downloads vmagent"
+  [ -z "$trivy" ] || [ "$(cat "$CUR_ROOT/bin/.trivy-version" 2>/dev/null)" = "$TRIVY_VERSION" ] || downloads="$downloads trivy"
+  [ -z "$want_api" ] || [ "$(cat "$CUR_ROOT/bin/.beyla-version" 2>/dev/null)" = "$BEYLA_VERSION" ] || downloads="$downloads beyla"
   # programs to download: ~300 MB at most (archives in /tmp, programs in /opt); an upgrade without downloads: little
   local need=50
   [ -z "$downloads" ] || need=300
@@ -1263,7 +1493,10 @@ preflight() {
   done
   [ -z "$ours_old" ] || pf info "units of an earlier Kernelis version, replaced by kernelis-* ones:$ours_old"
   [ -z "$foreign_old" ] || pf info "not installed by Kernelis, left alone:$foreign_old"
-  [ -z "$LEGACY_LAYOUT" ] || pf info "existing install: keeps its directories $ROOT, $ETC, $VAR and user $AGENT_USER"
+  case "$LAYOUT" in
+    migrate) pf info "existing install in $LEGACY_ROOT, $LEGACY_ETC, $LEGACY_VAR (user $LEGACY_USER): moved to $ROOT, $ETC, $VAR (user $AGENT_USER); settings, token, buffer and state kept" ;;
+    keep*) pf info "existing install: keeps its directories $ROOT, $ETC, $VAR and user $AGENT_USER (not moved: ${LAYOUT#keep })" ;;
+  esac
   # outbound
   if [ -n "$INGEST" ]; then
     if reach "$INGEST"; then pf ok "platform reachable: ${INGEST%/api/v1/write}"
@@ -1306,7 +1539,7 @@ port_owner() {
   exe=$(proc_exe "$pid")
   case "$exe" in
     "") echo unknown ;;
-    /opt/kernelis/*|/opt/huluwa/*) echo "ours $exe" ;;
+    "$ROOT_DIR"/*|"$LEGACY_ROOT"/*) echo "ours $exe" ;;
     *) echo "foreign $exe (pid $pid)" ;;
   esac
 }
@@ -1328,7 +1561,7 @@ foreign_monitoring() {
       *) continue ;;
     esac
     exe=$(proc_exe "${p#/proc/}")
-    case "$exe" in /opt/kernelis/*|/opt/huluwa/*) continue ;; esac
+    case "$exe" in "$ROOT_DIR"/*|"$LEGACY_ROOT"/*) continue ;; esac
     echo "$comm (pid ${p#/proc/}${exe:+, $exe})"
   done | head -n 10
 }
@@ -1342,10 +1575,19 @@ reach() {  # URL: did an HTTP(S) answer come back (any status)?
 # ------------------------------------------------------------------ --plan
 show_plan() {
   onoff() { if [ -n "$1" ]; then echo on; else echo "off${2:+ ($2)}"; fi; }
-  local sec_on="" upd_on="" logs_on=""
+  local sec_on="" upd_on="" logs_on="" ssh_on="" ctr_on="" http_on="" prof
   [ -n "$NO_SECURITY" ] || sec_on=1
   [ -n "$NO_AUTO_UPDATE" ] || upd_on=1
   [ -n "$NO_LOGS" ] || logs_on=1
+  [ -n "$NO_SSH" ] || ssh_on=1
+  [ -n "$NO_CONTAINERS" ] || ctr_on=1
+  [ -n "$NO_HTTP" ] || http_on=1
+  # the profile, and whether the switches still are what it sets
+  prof=${PROFILE:-recommended}
+  case "$prof:$NO_LOGS$NO_SSH$NO_CONTAINERS$NO_HTTP$NO_TRIVY" in
+    recommended:|minimal:11111) ;;
+    *) prof="$prof, changed by the options below" ;;
+  esac
   local b="node_exporter $NODE_EXPORTER_VERSION, vmagent $VM_VERSION"
   [ -n "$trivy" ] && b="$b, trivy $TRIVY_VERSION"
   [ -n "$want_api" ] && b="$b, beyla $BEYLA_VERSION"
@@ -1355,7 +1597,8 @@ Kernelis installation plan (nothing has been changed; this run is read-only)
 Platform        ${URL:-(none given: --url)}
 Metrics to      ${INGEST:-(none given)}
 Asset id        ${ASSET_ID:-detected at install: the cloud instance id, else the hostname plus 4 random digits}
-Settings        $( if [ -n "$conf_read" ]; then echo "existing install: $CONF, with the options given here on top"; elif [ -e "$CONF" ]; then echo "existing install ($CONF; readable by root only: the plan shows defaults + options given)"; else echo "new install"; fi )
+Settings        $( if [ -n "$conf_read" ]; then echo "existing install: $CUR_ETC/install.conf, with the options given here on top"; elif [ -e "$CUR_ETC/install.conf" ]; then echo "existing install ($CUR_ETC/install.conf; readable by root only: the plan shows defaults + options given)"; else echo "new install"; fi )$( [ "$LAYOUT" = migrate ] && printf '\n                moved from %s, %s, %s (user %s): settings, token, buffer and state kept' "$LEGACY_ROOT" "$LEGACY_ETC" "$LEGACY_VAR" "$LEGACY_USER" )
+Profile         $prof (--profile minimal | recommended)
 
 Directories and files
   $ROOT/bin
@@ -1399,12 +1642,15 @@ Outbound connections (HTTPS, started by this server)
       only while installing / upgrading: node_exporter, VictoriaMetrics, Trivy, Beyla archives (sha256 checked)
   169.254.169.254, 100.100.100.200
       cloud metadata, at install only (instance id)
-  127.0.0.1:9944 / 9933, /var/run/docker.sock
-      local only, read-only, if present (blockchain node RPC, Docker API)
+  127.0.0.1:9944 / 9933$( [ -n "$ctr_on" ] && echo ", /var/run/docker.sock" )
+      local only, read-only, if present (blockchain node RPC$( [ -n "$ctr_on" ] && echo ", Docker API" ))
 
 Collectors
-  every minute    git versions, SSH logins, local backups ($( [ -n "$BACKUPS" ] && echo configured || echo none configured)), API requests from access logs,
-                  blockchain node (if any), Docker containers, top processes, agent services
+  every minute    git versions, local backups ($( [ -n "$BACKUPS" ] && echo configured || echo none configured)), blockchain node (if any),
+                  top processes, agent services; host metrics (node_exporter)
+  SSH logins      $(onoff "$ssh_on" --no-ssh) (logins, failures, new sources, sudo; auth lines in the system log)
+  containers      $(onoff "$ctr_on" --no-containers) (Docker: state, health, restarts, CPU / memory; container logs, image scans)
+  API requests    $(onoff "$http_on" --no-http) (from proxy access logs: nginx, Apache, Traefik, Caddy, HAProxy$( [ -n "$ctr_on" ] && echo ", also in containers" ))
   error logs      $(onoff "$logs_on" --no-logs)
   security        $(onoff "$sec_on" --no-security) (listening ports, firewall, suspicious processes, security files; every 6 h: security updates, OS support, reboot)
   Trivy           $(onoff "$trivy" "--no-trivy") (app dependencies and running images, once a day)
@@ -1436,7 +1682,7 @@ preview_data() {
     if signed_release "$out/collectors"; then log "collectors: the signed release ($RELEASE_KEY_FP)"
     else log "warning: these collectors could not be checked against a signed release"; fi
   fi
-  farsight_json "$out/var" "$out" "${ASSET_ID:-(asset id)}" preview "$trivy" >"$out/farsight.json"
+  farsight_json "$out/var" "$out" "${ASSET_ID:-(asset id)}" preview "$trivy" "" >"$out/farsight.json"
   python3 "$out/collectors/run.py" -c "$out/farsight.json" --preview "$out/run" ${full:+--full}
   log "collectors and output are in $out (delete it when done: rm -rf $out)"
 }

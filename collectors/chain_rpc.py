@@ -150,25 +150,25 @@ def collect(cfg: dict, metrics, state: dict, now=None, rpc=None) -> None:
     track_blocks(rpc, state, best, authorities, genesis, slot_ms)
 
     lb = {"chain_genesis": genesis}
-    metrics.add("huluwa_chain_info", 1, "Chain node: which chain (genesis hash) and what node.",
+    metrics.add("axioryn_chain_info", 1, "Chain node: which chain (genesis hash) and what node.",
                 chain_genesis=genesis, chain_name=name, node_version=version, roles=",".join(roles))
-    metrics.add("huluwa_chain_best_height", best, "Best block seen by this node.", **lb)
-    metrics.add("huluwa_chain_finalized_height", finalized, "Finalized block seen by this node.", **lb)
-    metrics.add("huluwa_chain_peers", health.get("peers", 0), "Connected peers.", **lb)
-    metrics.add("huluwa_chain_syncing", 1 if health.get("isSyncing") else 0, "1 while the node is syncing.", **lb)
-    metrics.add("huluwa_chain_pending_extrinsics", pending, "Extrinsics waiting in the pool.", **lb)
-    metrics.add("huluwa_chain_rpc_latency_seconds", max(rpc.latencies) if rpc.latencies else None,
+    metrics.add("axioryn_chain_best_height", best, "Best block seen by this node.", **lb)
+    metrics.add("axioryn_chain_finalized_height", finalized, "Finalized block seen by this node.", **lb)
+    metrics.add("axioryn_chain_peers", health.get("peers", 0), "Connected peers.", **lb)
+    metrics.add("axioryn_chain_syncing", 1 if health.get("isSyncing") else 0, "1 while the node is syncing.", **lb)
+    metrics.add("axioryn_chain_pending_extrinsics", pending, "Extrinsics waiting in the pool.", **lb)
+    metrics.add("axioryn_chain_rpc_latency_seconds", max(rpc.latencies) if rpc.latencies else None,
                 "Slowest RPC call of this run.", **lb)
-    metrics.add("huluwa_chain_authorities", len(authorities), "Aura authorities in the current set.", **lb)
-    metrics.add("huluwa_chain_slot_duration_seconds", slot_ms / 1000 if slot_ms else None, "Aura slot duration.", **lb)
+    metrics.add("axioryn_chain_authorities", len(authorities), "Aura authorities in the current set.", **lb)
+    metrics.add("axioryn_chain_slot_duration_seconds", slot_ms / 1000 if slot_ms else None, "Aura slot duration.", **lb)
     cs = state.get("chains", {}).get(genesis, {})
     for i, who in enumerate(authorities):
         a = {"chain_genesis": genesis, "authority": who, "index": str(i)}
-        metrics.add("huluwa_chain_authored_blocks_total", cs.get("authored", {}).get(who, 0),
+        metrics.add("axioryn_chain_authored_blocks_total", cs.get("authored", {}).get(who, 0),
                     "Blocks authored, counted by this node since it started tracking.", "counter", **a)
-        metrics.add("huluwa_chain_missed_slots_total", cs.get("missed", {}).get(who, 0),
+        metrics.add("axioryn_chain_missed_slots_total", cs.get("missed", {}).get(who, 0),
                     "Slots the authority should have filled but no block appeared.", "counter", **a)
         last = cs.get("last_block", {}).get(who)
         if last:
-            metrics.add("huluwa_chain_last_authored_height", last[0], "Height of the authority's latest block.", **a)
-            metrics.add("huluwa_chain_last_authored_timestamp_seconds", int(last[1]), "When that block was seen.", **a)
+            metrics.add("axioryn_chain_last_authored_height", last[0], "Height of the authority's latest block.", **a)
+            metrics.add("axioryn_chain_last_authored_timestamp_seconds", int(last[1]), "When that block was seen.", **a)

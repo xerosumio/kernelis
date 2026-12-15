@@ -34,7 +34,9 @@ searched on the web UI. Container output is not included (the error samples abov
 Config (farsight.json -> "logs"):
   {"enabled": true, "files": [{"app": "worker", "path": "/srv/worker/*.log"}],
    "ship_url": "https://titan/insert/jsonline", "token_file": "/etc/kernelis/ingest-token",
-   "asset_id": "i-0abc...", "journald": true, "docker": true, "open_files": true}
+   "asset_id": "i-0abc...", "journald": true, "docker": true, "open_files": true, "auth": true}
+  docker: false (install.sh --no-containers) = no container logs; auth: false (--no-ssh) = no auth / sshd / sudo
+  lines in the system log
 
 Preview (run.py --preview, kernelis-preview): "preview_file" set = samples are appended to that file
 instead of being sent; "backfill_bytes" / "backfill_seconds" = on first sight, read the last N bytes of
@@ -239,9 +241,8 @@ class Grouper:
 
 
 # ------------------------------------------------------------------ sources
-# the agent's own units; huluwa-* are the names installs used before (until their next upgrade)
-OWN_UNITS = {"kernelis-collectors", "kernelis-vmagent", "kernelis-beyla", "kernelis-node-exporter", "kernelis-vulns", "kernelis-update",
-             "huluwa-collectors", "huluwa-vmagent", "huluwa-beyla"}
+# the agent's own units
+OWN_UNITS = {"kernelis-collectors", "kernelis-vmagent", "kernelis-beyla", "kernelis-node-exporter", "kernelis-vulns", "kernelis-update"}
 SKIP_IDENTIFIERS = {"sshd", "sshd-session", "sudo"}  # ssh_login collector covers these
 SKIP_PROCESSES = {"rsyslogd", "syslog-ng", "systemd-journal", "systemd-journald", "journalctl",
                   "vmagent", "node_exporter", "beyla", "dockerd", "containerd", "tail", "less"}
@@ -253,7 +254,7 @@ SYSTEM_AGENTS = re.compile(
     r"walinuxagent|waagent|hostguard|uniagent|aliyun-service|AliYunDun.*|qemu-guest-agent|ec2-instance-connect")
 LOGISH = re.compile(r"(?:\.log|\.out|\.err|\.log\.\d+)$|/logs?/[^/]+$", re.I)
 SKIP_PATH = re.compile(r"^/(?:proc|sys|dev|run/systemd)/|^/var/log/journal/|^/var/lib/docker/containers/|"
-                       r"^/var/lib/(?:kernelis|huluwa)/|\.(?:gz|zst|xz|bz2|zip)$|access[^/]*$|/lastlog$|/[wb]tmp$", re.I)
+                       r"^/var/lib/kernelis/|\.(?:gz|zst|xz|bz2|zip)$|access[^/]*$|/lastlog$|/[wb]tmp$", re.I)
 
 
 def read_new(path: str, st: dict, backfill: int = 0):
@@ -385,11 +386,13 @@ def open_log_files() -> list:
     return list(found.values())
 
 
-def journal_entries(st: dict, syslog: list | None = None, backfill: int = 0):
+def journal_entries(st: dict, syslog: list | None = None, backfill: int = 0, auth: bool = True, containers: bool = True):
     """Yield (app, message, priority, time) of new journald entries; keeps the cursor in st.
 
     syslog: collects the system log lines to ship (see the module doc), before any filtering.
-    backfill: on first sight read the last that many seconds instead of starting now (preview)."""
+    backfill: on first sight read the last that many seconds instead of starting now (preview).
+    auth=False (install.sh --no-ssh): no auth / authpriv, sshd or sudo lines in the system log.
+    containers=False (install.sh --no-containers): container output (journald log driver) is skipped."""
     fields = "MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,CONTAINER_NAME,_TRANSPORT,_COMM,SYSLOG_FACILITY"
     if not st.get("cursor") and backfill:
         cmd = ["journalctl", "-o", "json", "--no-pager", "--since", "@%d" % int(time.time() - backfill), "--output-fields=" + fields]
@@ -424,7 +427,8 @@ def journal_entries(st: dict, syslog: list | None = None, backfill: int = 0):
                 continue
             unit = (e.get("_SYSTEMD_UNIT") or "").rsplit(".", 1)[0]
             ident = e.get("SYSLOG_IDENTIFIER") or e.get("_COMM") or ""
-            if syslog is not None and not e.get("CONTAINER_NAME"):
+            if syslog is not None and not e.get("CONTAINER_NAME") and (auth or not (
+                    str(e.get("SYSLOG_FACILITY", "")) in AUTH_FACILITIES or ident in SKIP_IDENTIFIERS)):
                 try:
                     p_ = int(e.get("PRIORITY", 6))
                 except ValueError:
@@ -444,6 +448,8 @@ def journal_entries(st: dict, syslog: list | None = None, backfill: int = 0):
                     else:
                         st["syslog_dropped"] = st.get("syslog_dropped", 0) + 1
             if unit in OWN_UNITS or ident in SKIP_IDENTIFIERS or ident in OWN_UNITS:
+                continue
+            if e.get("CONTAINER_NAME") and not containers:
                 continue
             if e.get("CONTAINER_NAME"):
                 app = e["CONTAINER_NAME"]
@@ -546,7 +552,8 @@ def read_sources(cfg: dict, state: dict, run: Run) -> dict:
         groupers: dict = {}
         n = 0
         try:
-            for app, msg, prio, t in journal_entries(js, run.syslog if cfg.get("system", True) else None, int(cfg.get("backfill_seconds") or 0)):
+            for app, msg, prio, t in journal_entries(js, run.syslog if cfg.get("system", True) else None, int(cfg.get("backfill_seconds") or 0),
+                                                     auth=cfg.get("auth", True), containers=cfg.get("docker", True)):
                 n += 1
                 g = groupers.get(app)
                 if g is None:
@@ -640,29 +647,29 @@ def emit(metrics, state: dict, kinds: dict, now: float) -> None:
         del state["sampled"][k]
     for key, c in sorted(counts.items()):
         app, fp = key.split("|", 1)
-        metrics.add("huluwa_log_errors_total", c["n"], "Error log entries by app and fingerprint.", "counter",
+        metrics.add("axioryn_log_errors_total", c["n"], "Error log entries by app and fingerprint.", "counter",
                     app=app, source=c["src"], fingerprint=fp)
-        metrics.add("huluwa_log_pattern_info", 1, "What an error fingerprint looks like (ids and numbers replaced).",
+        metrics.add("axioryn_log_pattern_info", 1, "What an error fingerprint looks like (ids and numbers replaced).",
                     app=app, fingerprint=fp, pattern=c["pattern"])
-        metrics.add("huluwa_log_pattern_first_seen_timestamp_seconds", c["first"], "First time this error was seen.",
+        metrics.add("axioryn_log_pattern_first_seen_timestamp_seconds", c["first"], "First time this error was seen.",
                     app=app, fingerprint=fp)
-        metrics.add("huluwa_log_pattern_last_seen_timestamp_seconds", c["last"], "Last time this error was seen.",
+        metrics.add("axioryn_log_pattern_last_seen_timestamp_seconds", c["last"], "Last time this error was seen.",
                     app=app, fingerprint=fp)
     for kind, n in sorted(kinds.items()):
-        metrics.add("huluwa_log_sources", n, "Log sources watched.", kind=kind)
-    metrics.add("huluwa_log_watch_start_timestamp_seconds", state["since"], "When error log watching started here.")
-    metrics.add("huluwa_log_lines_total", state.get("lines", 0), "Log lines looked at.", "counter")
-    metrics.add("huluwa_log_skipped_bytes_total", state.get("skipped_bytes", 0),
+        metrics.add("axioryn_log_sources", n, "Log sources watched.", kind=kind)
+    metrics.add("axioryn_log_watch_start_timestamp_seconds", state["since"], "When error log watching started here.")
+    metrics.add("axioryn_log_lines_total", state.get("lines", 0), "Log lines looked at.", "counter")
+    metrics.add("axioryn_log_skipped_bytes_total", state.get("skipped_bytes", 0),
                 "Log bytes skipped because a source wrote more than 20 MB in a minute.", "counter")
-    metrics.add("huluwa_log_samples_shipped_total", state.get("shipped", 0), "Error samples sent to titan.", "counter")
-    metrics.add("huluwa_log_shipped_bytes_total", state.get("shipped_bytes", 0) + state.get("syslog_shipped_bytes", 0),
+    metrics.add("axioryn_log_samples_shipped_total", state.get("shipped", 0), "Error samples sent to titan.", "counter")
+    metrics.add("axioryn_log_shipped_bytes_total", state.get("shipped_bytes", 0) + state.get("syslog_shipped_bytes", 0),
                 "Bytes of error samples and system log lines sent to titan (uncompressed request bodies).", "counter")
-    metrics.add("huluwa_log_samples_dropped_total", state.get("dropped", 0),
+    metrics.add("axioryn_log_samples_dropped_total", state.get("dropped", 0),
                 "Error samples dropped because titan was unreachable.", "counter")
     js = state.get("journal") or {}
     for level, n in sorted((js.get("syslog_levels") or {}).items()):
-        metrics.add("huluwa_syslog_lines_total", n, "System log lines (journald, warning and worse, plus auth) by level.", "counter", level=level)
+        metrics.add("axioryn_syslog_lines_total", n, "System log lines (journald, warning and worse, plus auth) by level.", "counter", level=level)
     if js.get("syslog_levels") is not None or state.get("syslog_shipped"):
-        metrics.add("huluwa_syslog_shipped_total", state.get("syslog_shipped", 0), "System log lines sent to titan.", "counter")
-        metrics.add("huluwa_syslog_dropped_total", state.get("syslog_dropped", 0) + js.get("syslog_dropped", 0),
+        metrics.add("axioryn_syslog_shipped_total", state.get("syslog_shipped", 0), "System log lines sent to titan.", "counter")
+        metrics.add("axioryn_syslog_dropped_total", state.get("syslog_dropped", 0) + js.get("syslog_dropped", 0),
                     "System log lines not sent (over 500 a minute, or titan unreachable).", "counter")

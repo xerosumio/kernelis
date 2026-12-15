@@ -13,7 +13,7 @@
 #             (memory.stat), and memory.peak (the highest since the slice started; kernel 5.19+, else n/a)
 #   disk IO   the slice's io.stat rbytes / wbytes (cgroup v1: blkio.throttle.io_service_bytes)
 #   sent      metrics: vmagent_remotewrite_bytes_sent_total (compressed, as sent) from vmagent;
-#             logs: huluwa_log_shipped_bytes_total (request bodies) from node_exporter's textfile metrics.
+#             logs: axioryn_log_shipped_bytes_total (request bodies) from node_exporter's textfile metrics.
 #             Not counted: TLS overhead, the daily Trivy lookup and update downloads.
 # The collectors run once a minute and the security scans every 6 hours: measure 10+ minutes for the
 # steady state; a run that includes a scan (systemctl start kernelis-vulns.service) shows its peak.
@@ -66,7 +66,7 @@ sample() {
     read -r rd wr < <(v1 blkio blkio.throttle.io_service_bytes | awk '$2 == "Read" {r += $3} $2 == "Write" {w += $3} END {print r + 0, w + 0}')
   fi
   sm=$(curl -fsS --max-time 5 "http://$VMAGENT/metrics" 2>/dev/null | awk '/^vmagent_remotewrite_bytes_sent_total[{ ]/ {s += $NF} END {printf "%d", s}')
-  sl=$(curl -fsS --max-time 5 "http://$NODE/metrics" 2>/dev/null | awk '/^huluwa_log_shipped_bytes_total[{ ]/ {s += $NF} END {printf "%d", s}')
+  sl=$(curl -fsS --max-time 5 "http://$NODE/metrics" 2>/dev/null | awk '/^axioryn_log_shipped_bytes_total[{ ]/ {s += $NF} END {printf "%d", s}')
   echo "${cpu:-0} ${mem:-0} ${anon:-0} ${peak:--1} ${rd:-0} ${wr:-0} ${sm:-0} ${sl:-0} $(date +%s%N)"
 }
 

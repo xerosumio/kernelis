@@ -11,14 +11,14 @@ Only the top 10 by CPU, by memory and by disk I/O (read + write) are reported, p
 was in a top 10 during the last hour (so lines do not break off). CPU and disk are averages over the
 minute since the last run (the first run only reports memory).
 
-  huluwa_process_cpu_cores{process, container, user}                    cores in use
-  huluwa_process_memory_bytes{process, container, user}                 resident memory (RSS, summed)
-  huluwa_process_disk_read_bytes_per_second / _write_bytes_per_second    from /proc/PID/io
-  huluwa_process_count{process, container, user}
+  axioryn_process_cpu_cores{process, container, user}                    cores in use
+  axioryn_process_memory_bytes{process, container, user}                 resident memory (RSS, summed)
+  axioryn_process_disk_read_bytes_per_second / _write_bytes_per_second    from /proc/PID/io
+  axioryn_process_count{process, container, user}
 
 Also the agent's own services (systemd), so a component that keeps dying is seen:
-  huluwa_agent_service_restarts_total{service}   systemd's restart count (NRestarts)
-  huluwa_agent_service_failed{service}           1 = given up (e.g. Beyla after 3 crashes in an hour)
+  axioryn_agent_service_restarts_total{service}   systemd's restart count (NRestarts)
+  axioryn_agent_service_failed{service}           1 = given up (e.g. Beyla after 3 crashes in an hour)
 """
 
 from __future__ import annotations
@@ -228,15 +228,15 @@ def collect(cfg: dict, metrics, state: dict, proc: str = "/proc", now: float | N
         name, cid = key
         labels = {"process": name, "container": names.get(cid, cid[:12]) if cid else "", "user": g["users"].most_common(1)[0][0]}
         if rates:
-            metrics.add("huluwa_process_cpu_cores", g["ticks"] / CLK / elapsed, "CPU in use by the processes of this name (cores, last minute).", **labels)
-            metrics.add("huluwa_process_disk_read_bytes_per_second", g["r"] / elapsed, "Disk reads (last minute).", **labels)
-            metrics.add("huluwa_process_disk_write_bytes_per_second", g["w"] / elapsed, "Disk writes (last minute).", **labels)
-        metrics.add("huluwa_process_memory_bytes", g["rss"], "Resident memory of the processes of this name (summed).", **labels)
-        metrics.add("huluwa_process_count", g["n"], "Number of processes of this name.", **labels)
+            metrics.add("axioryn_process_cpu_cores", g["ticks"] / CLK / elapsed, "CPU in use by the processes of this name (cores, last minute).", **labels)
+            metrics.add("axioryn_process_disk_read_bytes_per_second", g["r"] / elapsed, "Disk reads (last minute).", **labels)
+            metrics.add("axioryn_process_disk_write_bytes_per_second", g["w"] / elapsed, "Disk writes (last minute).", **labels)
+        metrics.add("axioryn_process_memory_bytes", g["rss"], "Resident memory of the processes of this name (summed).", **labels)
+        metrics.add("axioryn_process_count", g["n"], "Number of processes of this name.", **labels)
 
     for unit, restarts, failed in services(run):
-        metrics.add("huluwa_agent_service_restarts_total", restarts, "systemd restarts of an agent service.", "counter", service=unit)
-        metrics.add("huluwa_agent_service_failed", 1 if failed else 0, "1 if systemd gave the agent service up.", service=unit)
+        metrics.add("axioryn_agent_service_restarts_total", restarts, "systemd restarts of an agent service.", "counter", service=unit)
+        metrics.add("axioryn_agent_service_failed", 1 if failed else 0, "1 if systemd gave the agent service up.", service=unit)
 
     state["t"] = now
     state["pids"] = cur

@@ -139,19 +139,19 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, lines=Non
     state["initialized"] = True
 
     c = state.get("counters", {})
-    metrics.add("huluwa_ssh_login_failures_total", c.get("failures", 0), "Failed SSH password/key attempts.", "counter")
-    metrics.add("huluwa_ssh_invalid_user_total", c.get("invalid", 0), "SSH attempts for non-existent users.", "counter")
-    metrics.add("huluwa_ssh_login_new_source_total", c.get("new_source", 0),
+    metrics.add("axioryn_ssh_login_failures_total", c.get("failures", 0), "Failed SSH password/key attempts.", "counter")
+    metrics.add("axioryn_ssh_invalid_user_total", c.get("invalid", 0), "SSH attempts for non-existent users.", "counter")
+    metrics.add("axioryn_ssh_login_new_source_total", c.get("new_source", 0),
                 "Successful SSH logins from a never-seen, non-allow-listed IP.", "counter")
     for key, n in sorted(c.items()):
         parts = key.split("|")
         if parts[0] == "success":
-            metrics.add("huluwa_ssh_login_success_total", n, "Successful SSH logins.", "counter",
+            metrics.add("axioryn_ssh_login_success_total", n, "Successful SSH logins.", "counter",
                         user=parts[1], method=parts[2])
         elif parts[0] == "sudo":
-            metrics.add("huluwa_sudo_commands_total", n, "sudo commands run.", "counter", user=parts[1])
+            metrics.add("axioryn_sudo_commands_total", n, "sudo commands run.", "counter", user=parts[1])
     for r in state.get("recent", []):
-        metrics.add("huluwa_ssh_last_login_timestamp_seconds", r["t"],
+        metrics.add("axioryn_ssh_last_login_timestamp_seconds", r["t"],
                     "Recent successful logins (approx. time of detection).",
                     user=r["user"], source_ip=r["ip"], method=r["method"])
-    metrics.add("huluwa_ssh_known_sources", len(state.get("known_ips", {})), "Distinct source IPs learned.")
+    metrics.add("axioryn_ssh_known_sources", len(state.get("known_ips", {})), "Distinct source IPs learned.")

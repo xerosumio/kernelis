@@ -44,9 +44,9 @@ def test_first_run_learns_then_detects_new_source():
     m = Metrics()
     ssh_login.collect({"allow_cidrs": ["192.0.2.0/24"]}, m, state, now=2, lines=new)
     text = m.render()
-    assert "huluwa_ssh_login_new_source_total 1" in text
-    assert "huluwa_ssh_login_failures_total 1" in text
-    assert 'huluwa_ssh_login_success_total{method="publickey",user="eve"} 2' in text
+    assert "axioryn_ssh_login_new_source_total 1" in text
+    assert "axioryn_ssh_login_failures_total 1" in text
+    assert 'axioryn_ssh_login_success_total{method="publickey",user="eve"} 2' in text
 
 
 def test_file_rotation(tmp_path):
@@ -70,9 +70,9 @@ def test_local_backup(tmp_path):
     local_backup.collect({"backups": [{"id": "pg", "path": str(tmp_path / "*.sql.gz"), "every": "24h"},
                                       {"id": "none", "path": str(tmp_path / "nope*"), "every": "1h"}]}, m, {})
     text = m.render()
-    assert 'huluwa_backup_last_size_bytes{backup_id="pg"' in text and "} 40" in text
-    assert 'huluwa_backup_previous_size_bytes{backup_id="pg"' in text
-    assert 'huluwa_backup_found{backup_id="none",kind="local"' in text
+    assert 'axioryn_backup_last_size_bytes{backup_id="pg"' in text and "} 40" in text
+    assert 'axioryn_backup_previous_size_bytes{backup_id="pg"' in text
+    assert 'axioryn_backup_found{backup_id="none",kind="local"' in text
 
 
 @pytest.mark.skipif(subprocess.run(["git", "--version"], capture_output=True).returncode != 0, reason="no git")
@@ -92,8 +92,8 @@ def test_git_version_detects_update_and_dirty(tmp_path):
     m = Metrics()
     git_version.collect(cfg, m, state, now=100)
     text = m.render()
-    assert 'app="core-api"' in text and "huluwa_git_changes_total" in text
-    assert "huluwa_git_last_change_timestamp_seconds" not in text
+    assert 'app="core-api"' in text and "axioryn_git_changes_total" in text
+    assert "axioryn_git_last_change_timestamp_seconds" not in text
 
     (repo / "a.txt").write_text("2")
     g("commit", "-qam", "two")
@@ -101,8 +101,8 @@ def test_git_version_detects_update_and_dirty(tmp_path):
     m = Metrics()
     git_version.collect(cfg, m, state, now=200)
     text = m.render()
-    assert "huluwa_git_last_change_timestamp_seconds{" in text and "} 200" in text
-    dirty = [line for line in text.splitlines() if line.startswith("huluwa_git_dirty{")]
+    assert "axioryn_git_last_change_timestamp_seconds{" in text and "} 200" in text
+    dirty = [line for line in text.splitlines() if line.startswith("axioryn_git_dirty{")]
     assert dirty and dirty[0].endswith(" 1")
 
 
@@ -140,13 +140,13 @@ def test_http_collect_counts_without_private_data():
     m = Metrics()
     http_access.collect({}, m, st, lines_by_app={"backend": lines})
     text = m.render()
-    assert 'huluwa_http_requests_total{app="backend",method="GET",route="/api/users/:id",status="2xx"} 1' in text
-    assert 'huluwa_http_requests_total{app="backend",method="GET",route="/api/users/:id",status="5xx"} 1' in text
+    assert 'axioryn_http_requests_total{app="backend",method="GET",route="/api/users/:id",status="2xx"} 1' in text
+    assert 'axioryn_http_requests_total{app="backend",method="GET",route="/api/users/:id",status="5xx"} 1' in text
     assert 'method="OTHER",route="/coffee",status="4xx"} 1' in text
     assert 'le="0.05",method="GET",route="/api/users/:id"} 1' in text
-    assert 'huluwa_http_request_duration_seconds_count{app="backend",method="GET",route="/api/users/:id"} 2' in text
-    assert 'huluwa_http_client_requests{app="backend",client_ip="9.9.9.9"} 3' in text
-    assert 'huluwa_http_clients{app="backend"} 1' in text
+    assert 'axioryn_http_request_duration_seconds_count{app="backend",method="GET",route="/api/users/:id"} 2' in text
+    assert 'axioryn_http_client_requests{app="backend",client_ip="9.9.9.9"} 3' in text
+    assert 'axioryn_http_clients{app="backend"} 1' in text
     for secret in ("hunter2", "password", "bob", "ua\""):
         assert secret not in text
     # counters keep growing across runs
@@ -224,17 +224,17 @@ def test_chain_collect_authorship_and_missed_slots():
     m = Metrics()
     chain_rpc.collect({}, m, st, rpc=FakeRpc(14, slots, auth))
     text = m.render()
-    assert 'huluwa_chain_best_height{chain_genesis="0xgen"} 14' in text
-    assert 'huluwa_chain_finalized_height{chain_genesis="0xgen"} 12' in text
-    assert 'huluwa_chain_pending_extrinsics{chain_genesis="0xgen"} 2' in text
-    assert 'huluwa_chain_slot_duration_seconds{chain_genesis="0xgen"} 6' in text
+    assert 'axioryn_chain_best_height{chain_genesis="0xgen"} 14' in text
+    assert 'axioryn_chain_finalized_height{chain_genesis="0xgen"} 12' in text
+    assert 'axioryn_chain_pending_extrinsics{chain_genesis="0xgen"} 2' in text
+    assert 'axioryn_chain_slot_duration_seconds{chain_genesis="0xgen"} 6' in text
     assert 'chain_name="Example Network"' in text
     # slot 101 -> auth[2], 102 -> auth[0], 104 -> auth[2], 105 -> auth[0]
     a0, a1, a2 = auth
-    assert 'huluwa_chain_authored_blocks_total{authority="%s",chain_genesis="0xgen",index="0"} 2' % a0 in text
-    assert 'huluwa_chain_authored_blocks_total{authority="%s",chain_genesis="0xgen",index="2"} 2' % a2 in text
-    assert 'huluwa_chain_missed_slots_total{authority="%s",chain_genesis="0xgen",index="1"} 1' % a1 in text
-    assert 'huluwa_chain_last_authored_height{authority="%s",chain_genesis="0xgen",index="0"} 14' % a0 in text
+    assert 'axioryn_chain_authored_blocks_total{authority="%s",chain_genesis="0xgen",index="0"} 2' % a0 in text
+    assert 'axioryn_chain_authored_blocks_total{authority="%s",chain_genesis="0xgen",index="2"} 2' % a2 in text
+    assert 'axioryn_chain_missed_slots_total{authority="%s",chain_genesis="0xgen",index="1"} 1' % a1 in text
+    assert 'axioryn_chain_last_authored_height{authority="%s",chain_genesis="0xgen",index="0"} 14' % a0 in text
 
 
 def test_chain_collect_without_node_reports_nothing():
@@ -247,11 +247,11 @@ def test_agent_inventory_only_with_project():
     import run
 
     plain = run.agent_metrics({"agent_version": "abc"}).render()
-    assert 'huluwa_agent_info{version="abc"} 1' in plain
-    assert "huluwa_agent_asset_info" not in plain
+    assert 'axioryn_agent_info{version="abc"} 1' in plain
+    assert "axioryn_agent_asset_info" not in plain
 
     out = run.agent_metrics({"asset": {"project": "IDC-Prod", "role": "DB", "env": "Prod", "name": "", "app": "pg,api"}}).render()
-    line = next(x for x in out.splitlines() if x.startswith("huluwa_agent_asset_info{"))
+    line = next(x for x in out.splitlines() if x.startswith("axioryn_agent_asset_info{"))
     assert 'project="IDC-Prod"' in line and 'role="db"' in line and 'env="prod"' in line and 'app="pg,api"' in line
     assert 'name=""' not in line  # falls back to the host name
     assert "probe=" not in line
@@ -336,8 +336,8 @@ def test_http_docker_proxy_containers(tmp_path, monkeypatch):
     st = {}
     m = Metrics()
     http_access.collect(cfg, m, st, now=1000)  # first sight: start at the end
-    assert "huluwa_http_requests_total" not in m.render()
-    assert 'huluwa_http_access_source{app="coolify-proxy",proxy="traefik",source="docker"} 1' in m.render()
+    assert "axioryn_http_requests_total" not in m.render()
+    assert 'axioryn_http_access_source{app="coolify-proxy",proxy="traefik",source="docker"} 1' in m.render()
     with open(log, "a", encoding="utf-8") as f:
         for l in ['time="x" level=info msg="Starting provider"',
                   '203.0.113.9 - - [02/Dec/2026:19:22:00 +0000] "GET /api/x/1 HTTP/1.1" 200 10 "-" "ua" 1 "r@docker" "http://s" 3ms']:
@@ -345,8 +345,8 @@ def test_http_docker_proxy_containers(tmp_path, monkeypatch):
     m = Metrics()
     http_access.collect(cfg, m, st, now=2000)
     text = m.render()
-    assert 'huluwa_http_requests_total{app="coolify-proxy",method="GET",route="/api/x/:id",status="2xx"} 1' in text
-    assert 'huluwa_http_access_last_request_timestamp_seconds{app="coolify-proxy"} 2000' in text
+    assert 'axioryn_http_requests_total{app="coolify-proxy",method="GET",route="/api/x/:id",status="2xx"} 1' in text
+    assert 'axioryn_http_access_last_request_timestamp_seconds{app="coolify-proxy"} 2000' in text
 
 
 def test_http_log_files_by_proxy(tmp_path, monkeypatch):

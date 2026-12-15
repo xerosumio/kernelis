@@ -29,14 +29,14 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None) -> None:
                 files.append((st.st_mtime, _dir_size(p)))
         files.sort(reverse=True)
         labels = {"backup_id": b["id"], "kind": "local", "location": b["path"]}
-        metrics.add("huluwa_backup_found", 1 if files else 0, "1 if at least one backup exists.", **labels)
-        metrics.add("huluwa_backup_expected_interval_seconds", parse_duration(b["every"]),
+        metrics.add("axioryn_backup_found", 1 if files else 0, "1 if at least one backup exists.", **labels)
+        metrics.add("axioryn_backup_expected_interval_seconds", parse_duration(b["every"]),
                     "Configured backup interval.", **labels)
         if files:
-            metrics.add("huluwa_backup_last_success_timestamp_seconds", files[0][0], "Newest backup time.", **labels)
-            metrics.add("huluwa_backup_last_size_bytes", files[0][1], "Newest backup size.", **labels)
+            metrics.add("axioryn_backup_last_success_timestamp_seconds", files[0][0], "Newest backup time.", **labels)
+            metrics.add("axioryn_backup_last_size_bytes", files[0][1], "Newest backup size.", **labels)
         if len(files) > 1:
-            metrics.add("huluwa_backup_previous_size_bytes", files[1][1], "Previous backup size.", **labels)
+            metrics.add("axioryn_backup_previous_size_bytes", files[1][1], "Previous backup size.", **labels)
 
 
 def _dir_size(path: str) -> int:

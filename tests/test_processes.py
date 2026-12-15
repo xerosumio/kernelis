@@ -48,7 +48,7 @@ def test_group_names():
     assert pr.group_name("node", "/usr/bin/node", ["node", "--max-old-space-size=512", "/srv/app/server.js"]) == "node server.js"
     assert pr.group_name("python3", "/usr/bin/python3.11", ["python3", "-m", "gunicorn", "app:app"]) == "python3.11 gunicorn"
     assert pr.group_name("java", "/usr/lib/jvm/bin/java", ["java", "-Xmx1g", "-jar", "/opt/x/app.jar"]) == "java app.jar"
-    assert pr.group_name("beyla", "/opt/huluwa/bin/beyla (deleted)", ["/opt/huluwa/bin/beyla"]) == "beyla"
+    assert pr.group_name("beyla", "/opt/kernelis/bin/beyla (deleted)", ["/opt/kernelis/bin/beyla"]) == "beyla"
 
 
 def test_collect(tmp_path, monkeypatch):
@@ -68,9 +68,9 @@ def test_collect(tmp_path, monkeypatch):
     m = Metrics()
     pr.collect({}, m, state, proc=root, now=t0, names={CID: "billing-db-1"}, run=lambda a: "")
     first = m.render()
-    assert "huluwa_process_cpu_cores" not in first  # no rate on the first run
-    assert 'huluwa_process_count{container="",process="php-fpm",user=' in first
-    assert 'huluwa_process_memory_bytes{container="billing-db-1",process="postgres"' in first
+    assert "axioryn_process_cpu_cores" not in first  # no rate on the first run
+    assert 'axioryn_process_count{container="",process="php-fpm",user=' in first
+    assert 'axioryn_process_memory_bytes{container="billing-db-1",process="postgres"' in first
 
     # a minute later: php-fpm used 60 s of CPU between the two workers, postgres read 60 MB, a new worker started
     root2 = str(tmp_path / "p2")
@@ -85,14 +85,14 @@ def test_collect(tmp_path, monkeypatch):
     pr.collect({}, m, state, proc=root2, now=t0 + 60, names={CID: "billing-db-1"}, run=lambda a: svc)
     text = m.render()
     line = lambda name, proc: next(l for l in text.splitlines() if l.startswith(name + "{") and 'process="%s"' % proc in l)
-    assert line("huluwa_process_cpu_cores", "php-fpm").endswith(" 1.1")  # (30 + 30 + 6) s / 60 s
-    assert line("huluwa_process_count", "php-fpm").endswith(" 3")
-    assert line("huluwa_process_disk_read_bytes_per_second", "postgres").endswith(" 1048576")
-    assert line("huluwa_process_disk_write_bytes_per_second", "postgres").endswith(" 0")
-    assert 'container="billing-db-1"' in line("huluwa_process_cpu_cores", "postgres")
-    assert 'huluwa_agent_service_restarts_total{service="kernelis-beyla"} 7' in text
-    assert 'huluwa_agent_service_failed{service="kernelis-beyla"} 1' in text
-    assert 'huluwa_agent_service_failed{service="kernelis-vmagent"} 0' in text
+    assert line("axioryn_process_cpu_cores", "php-fpm").endswith(" 1.1")  # (30 + 30 + 6) s / 60 s
+    assert line("axioryn_process_count", "php-fpm").endswith(" 3")
+    assert line("axioryn_process_disk_read_bytes_per_second", "postgres").endswith(" 1048576")
+    assert line("axioryn_process_disk_write_bytes_per_second", "postgres").endswith(" 0")
+    assert 'container="billing-db-1"' in line("axioryn_process_cpu_cores", "postgres")
+    assert 'axioryn_agent_service_restarts_total{service="kernelis-beyla"} 7' in text
+    assert 'axioryn_agent_service_failed{service="kernelis-beyla"} 1' in text
+    assert 'axioryn_agent_service_failed{service="kernelis-vmagent"} 0' in text
     assert "node_exporter" not in text  # not installed
     assert "[kswapd0]" not in text  # gone and never used anything
 
@@ -107,5 +107,5 @@ def test_top_and_sticky(tmp_path, monkeypatch):
     state = {"top": {"p00\0": now - 1800, "p01\0": now - 7200}}
     m = Metrics()
     pr.collect({}, m, state, proc=root, now=now, names={}, run=lambda a: "")
-    shown = sorted(l.split('process="')[1].split('"')[0] for l in m.render().splitlines() if l.startswith("huluwa_process_count{"))
+    shown = sorted(l.split('process="')[1].split('"')[0] for l in m.render().splitlines() if l.startswith("axioryn_process_count{"))
     assert shown == ["p00"] + ["p%02d" % i for i in range(2, 12)]

@@ -127,11 +127,11 @@ def test_metrics_and_expiry():
     m = Metrics()
     L.emit(m, state, {"journald": 1, "docker": 0, "file": 2}, 1000.0)
     text = m.render()
-    assert 'huluwa_log_errors_total{app="api",fingerprint="' in text
+    assert 'axioryn_log_errors_total{app="api",fingerprint="' in text
     assert 'pattern="boom <n>"' in text
     m = Metrics()
     L.emit(m, state, {}, 1000.0 + 8 * 86400)
-    assert "huluwa_log_errors_total" not in m.render()
+    assert "axioryn_log_errors_total" not in m.render()
 
 
 def test_pm2_names():
@@ -180,7 +180,7 @@ def test_collect_end_to_end_ships_samples(tmp_path):
     rec = json.loads(body)
     assert rec["asset_id"] == "i-123" and rec["app"] == "worker" and rec["pattern"] == "charge failed password=*** for order <n>"
     assert "hunter2" not in body.decode()
-    assert 'huluwa_log_sources{kind="file"} 1' in m.render()
+    assert 'axioryn_log_sources{kind="file"} 1' in m.render()
     assert state["pending"] == []
 
 
@@ -255,6 +255,13 @@ def test_system_logs(monkeypatch):
     assert syslog[0]["kind"] == "syslog" and syslog[0]["_time"].startswith("2025-11-24T16:00:00")
     assert "hunter2" not in syslog[2]["_msg"]
     assert st["syslog_levels"] == {"err": 1, "info": 1, "warning": 1}
+
+    # --no-ssh: no auth / sshd lines; --no-containers: container output is not an app error either
+    st, syslog = {"cursor": "c0"}, []
+    apps = [a for a, *_ in L.journal_entries(st, syslog, auth=False, containers=False)]
+    assert [s["unit"] for s in syslog] == ["kernel", "kernelis-beyla"] and "web-1" not in apps
+    st, syslog = {"cursor": "c0"}, []
+    assert "web-1" in [a for a, *_ in L.journal_entries(st, syslog)]
 
     monkeypatch.setattr(L, "MAX_SYSLOG_RUN", 1)
     st, syslog = {"cursor": "c0"}, []

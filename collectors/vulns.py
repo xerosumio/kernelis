@@ -260,35 +260,35 @@ def esm_enabled(root: str = "/") -> bool:
 
 
 def emit(metrics, rel: dict, result: dict | None, esm: bool, scanned: float) -> None:
-    metrics.add("huluwa_os_info", 1, "Operating system.", os=rel.get("ID", "unknown"), version=rel.get("VERSION_ID", ""),
+    metrics.add("axioryn_os_info", 1, "Operating system.", os=rel.get("ID", "unknown"), version=rel.get("VERSION_ID", ""),
                 name=rel.get("PRETTY_NAME", ""))
     end = support_end(rel, esm)
     if end:
-        metrics.add("huluwa_os_support_end_timestamp_seconds", end,
+        metrics.add("axioryn_os_support_end_timestamp_seconds", end,
                     "End of security updates for this OS version (Ubuntu: ESM when enabled).")
-    metrics.add("huluwa_vulns_last_scan_timestamp_seconds", scanned, "Last security update check.")
+    metrics.add("axioryn_vulns_last_scan_timestamp_seconds", scanned, "Last security update check.")
     if not result:
-        metrics.add("huluwa_security_updates_supported", 0, "1 if this OS's package manager can report security updates.")
+        metrics.add("axioryn_security_updates_supported", 0, "1 if this OS's package manager can report security updates.")
         return
-    metrics.add("huluwa_security_updates_supported", 1, "1 if this OS's package manager can report security updates.")
+    metrics.add("axioryn_security_updates_supported", 1, "1 if this OS's package manager can report security updates.")
     counts = {s: 0 for s in ("critical", "important", "moderate", "low", "unknown")}
     cves = set()
     for u in result["updates"]:
         counts[u["severity"]] = counts.get(u["severity"], 0) + 1
         cves.update(u["cves"])
     for sev, n in counts.items():
-        metrics.add("huluwa_security_updates", n, "Pending security updates.", severity=sev)
-    metrics.add("huluwa_security_update_cves", len(cves), "CVEs fixed by the pending security updates (RHEL family).")
+        metrics.add("axioryn_security_updates", n, "Pending security updates.", severity=sev)
+    metrics.add("axioryn_security_update_cves", len(cves), "CVEs fixed by the pending security updates (RHEL family).")
     for u in result["updates"][:MAX_PACKAGES]:
-        metrics.add("huluwa_security_update", 1, "One pending security update.", package=u["package"],
+        metrics.add("axioryn_security_update", 1, "One pending security update.", package=u["package"],
                     installed=u["installed"], available=u["available"], severity=u["severity"],
                     source=u.get("source", ""),
                     cves=",".join(u["cves"][:MAX_CVES_LABEL]) + (" +%d" % (len(u["cves"]) - MAX_CVES_LABEL)
                                                                    if len(u["cves"]) > MAX_CVES_LABEL else ""))
     if result.get("metadata_age") is not None:
-        metrics.add("huluwa_security_updates_metadata_age_seconds", result["metadata_age"],
+        metrics.add("axioryn_security_updates_metadata_age_seconds", result["metadata_age"],
                     "Age of the package lists the check used.")
-    metrics.add("huluwa_reboot_required", 1 if result.get("reboot") else 0, "1 if the OS asks for a reboot after updates.")
+    metrics.add("axioryn_reboot_required", 1 if result.get("reboot") else 0, "1 if the OS asks for a reboot after updates.")
 
 
 def collect(cfg: dict, metrics, state: dict, now: float | None = None) -> None:
@@ -308,6 +308,6 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None) -> None:
     emit(metrics, rel, result, rel.get("ID") == "ubuntu" and esm_enabled(), now)
     if apt or shutil.which("rpm"):
         for name, version in key_packages(apt):
-            metrics.add("huluwa_os_package", 1, "Installed version of a package that decides the server's crypto "
+            metrics.add("axioryn_os_package", 1, "Installed version of a package that decides the server's crypto "
                         "(SSH, TLS libraries, proxies).", package=name, version=version)
     state["last_scan"] = now

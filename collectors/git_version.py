@@ -136,14 +136,14 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None) -> None:
         prev["last_seen"] = now
 
         labels = {"repo": path, "app": info["app"]}
-        metrics.add("huluwa_git_info", 1, "Code version of a git checkout on this server.",
+        metrics.add("axioryn_git_info", 1, "Code version of a git checkout on this server.",
                     commit=info["commit"], branch=info["branch"], tag=info["tag"], describe=info["describe"], **labels)
-        metrics.add("huluwa_git_dirty", info["dirty"], "1 if tracked files were modified on the server; files = which.",
+        metrics.add("axioryn_git_dirty", info["dirty"], "1 if tracked files were modified on the server; files = which.",
                     files=info.get("files", ""), **labels)
-        metrics.add("huluwa_git_commit_timestamp_seconds", info["commit_ts"] or None, "Commit time of HEAD.", **labels)
-        metrics.add("huluwa_git_changes_total", prev["changes"], "Times HEAD changed (updates).", "counter", **labels)
+        metrics.add("axioryn_git_commit_timestamp_seconds", info["commit_ts"] or None, "Commit time of HEAD.", **labels)
+        metrics.add("axioryn_git_changes_total", prev["changes"], "Times HEAD changed (updates).", "counter", **labels)
         if prev.get("changed_at"):
-            metrics.add("huluwa_git_last_change_timestamp_seconds", prev["changed_at"],
+            metrics.add("axioryn_git_last_change_timestamp_seconds", prev["changed_at"],
                         "When HEAD last changed; from/to are the commits.",
                         to=info["commit"], **{"from": prev.get("from", "")}, **labels)
 

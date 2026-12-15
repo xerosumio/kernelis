@@ -23,7 +23,9 @@ check new advisories (malicious packages, news) against them without rescanning 
 Config (farsight.json -> "trivy"):
   {"enabled": true, "binary": "/opt/kernelis/bin/trivy", "server": "https://titan/trivy",
    "token_file": "/etc/kernelis/ingest-token", "paths": ["/srv/app"], "git_state": ".../git_version.json",
-   "ship_url": "https://titan/insert/jsonline", "asset_id": "i-0abc..."}
+   "ship_url": "https://titan/insert/jsonline", "asset_id": "i-0abc...",
+   "agent_root": "/opt/kernelis",   # the agent's own programs: not scanned
+   "images": true}                  # false (install.sh --no-containers): no container images
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ ECOSYSTEMS = {
     "pub": "Pub", "hex": "Hex",
 }
 OS_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/usr/libexec/", "/lib/", "/lib64/",
-           "/usr/lib64/", "/snap/", "/opt/kernelis/", "/opt/huluwa/", "/proc/", "/memfd:")
+           "/usr/lib64/", "/snap/", "/opt/kernelis/", "/proc/", "/memfd:")
 NO_SCAN_DIRS = {"/", "/root", "/home", "/tmp", "/var/tmp", "/dev/shm", "/usr", "/usr/local", "/opt", "/srv", "/var"}
 # Do not start new Trivy work when free RAM is below max(256 MiB, 20% of MemTotal) — same rule on every host size.
 MEM_PRESSURE_MIN_KB = 256 * 1024
@@ -134,8 +136,10 @@ def targets(cfg: dict, now: float, exes=None, images=None) -> list:
     """[(kind, target)]: dirs first, then program directories not inside them, then images."""
     dirs = sorted({os.path.realpath(p) for p in cfg.get("paths", []) if os.path.isdir(p)}
                   | set(repo_dirs(cfg.get("git_state", "/var/lib/kernelis/state/git_version.json"), now)))
-    bins = program_dirs(running_exes() if exes is None else exes, dirs)
-    imgs = running_images() if images is None else images
+    # the agent's own programs (install.sh passes its directory) are not the server's apps
+    bins = program_dirs(running_exes() if exes is None else exes, dirs + [d for d in [cfg.get("agent_root")] if d])
+    # --no-containers: no images
+    imgs = [] if cfg.get("images") is False else running_images() if images is None else images
     return [("dir", d) for d in dirs] + [("binary", b) for b in bins] + [("image", i) for i in imgs]
 
 
@@ -226,31 +230,31 @@ def scan(cfg: dict, kind: str, target: str) -> dict:
 
 # ------------------------------------------------------------------ collect
 def emit(metrics, results: dict, current: list, now: float) -> None:
-    metrics.add("huluwa_app_vulns_enabled", 1, "1 when application / image vulnerability scanning is on.")
+    metrics.add("axioryn_app_vulns_enabled", 1, "1 when application / image vulnerability scanning is on.")
     rows = []
     for kind, target in current:
         r = results.get("%s|%s" % (kind, target))
         if not r:
             continue
         labels = {"kind": kind, "target": target}
-        metrics.add("huluwa_app_vulns_scan_ok", 1 if r.get("ok") else 0, "1 if the last scan of the target worked.",
+        metrics.add("axioryn_app_vulns_scan_ok", 1 if r.get("ok") else 0, "1 if the last scan of the target worked.",
                     **labels)
-        metrics.add("huluwa_app_vulns_scan_timestamp_seconds", r.get("t", 0), "Last scan of the target.", **labels)
+        metrics.add("axioryn_app_vulns_scan_timestamp_seconds", r.get("t", 0), "Last scan of the target.", **labels)
         if not r.get("counts"):
             continue  # never scanned successfully; a failed rescan keeps the previous results
         for sev, by in r["counts"].items():
             for fixable, n in by.items():
-                metrics.add("huluwa_app_vulns", n, "Vulnerabilities in a target by severity, fixable = a fixed version exists.",
+                metrics.add("axioryn_app_vulns", n, "Vulnerabilities in a target by severity, fixable = a fixed version exists.",
                             severity=sev, fixable=fixable, **labels)
         rows += [dict(v, kind=kind, target=target) for v in r["vulns"]]
     rank = {s: i for i, s in enumerate(SEVERITIES)}
     rows.sort(key=lambda v: (rank[v["severity"]], not v["fixed"], v["target"], v["package"]))
     for v in rows[:MAX_VULN_ROWS]:
-        metrics.add("huluwa_app_vuln", 1, "One critical / high vulnerability (first %d per server)." % MAX_VULN_ROWS,
+        metrics.add("axioryn_app_vuln", 1, "One critical / high vulnerability (first %d per server)." % MAX_VULN_ROWS,
                     kind=v["kind"], target=v["target"], id=v["id"], package=v["package"], installed=v["installed"],
                     fixed=v["fixed"], severity=v["severity"])
-    metrics.add("huluwa_app_vulns_targets", len(current), "Targets found to scan.")
-    metrics.add("huluwa_app_vulns_last_run_timestamp_seconds", now, "Last run of the application vulnerability scan.")
+    metrics.add("axioryn_app_vulns_targets", len(current), "Targets found to scan.")
+    metrics.add("axioryn_app_vulns_last_run_timestamp_seconds", now, "Last run of the application vulnerability scan.")
 
 
 def collect(cfg: dict, metrics, state: dict, now: float | None = None, found=None, scanner=None, shipper=None) -> None:
@@ -272,7 +276,7 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, found=Non
     due = sorted((t for t in current if now - results.get("%s|%s" % t, {}).get("t", 0) >= RESCAN),
                  key=lambda t: results.get("%s|%s" % t, {}).get("t", 0))
     if due and host_memory_pressure():
-        metrics.add("huluwa_app_vulns_deferred", len(due),
+        metrics.add("axioryn_app_vulns_deferred", len(due),
                     "Targets not scanned this run: host low on memory (retried on the next vulns run).")
         due = []
     for kind, target in due:
@@ -295,7 +299,7 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, found=Non
     for kind, target in current:
         r = results.get("%s|%s" % (kind, target), {})
         if "packages" in r:
-            metrics.add("huluwa_app_packages", r["packages"], "Library packages found in a target (inventory sent to titan).",
+            metrics.add("axioryn_app_packages", r["packages"], "Library packages found in a target (inventory sent to titan).",
                         kind=kind, target=target)
     if shipped_failed:
-        metrics.add("huluwa_app_inventory_ship_failures", shipped_failed, "Targets whose package inventory could not be sent this run.")
+        metrics.add("axioryn_app_inventory_ship_failures", shipped_failed, "Targets whose package inventory could not be sent this run.")

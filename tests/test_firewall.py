@@ -177,10 +177,10 @@ def test_collect_metrics_and_rules():
     m = Metrics()
     fw.collect(m, [("tcp", 22), ("tcp", 443)], run=runner({"iptables-save": UFW_DOCKER}))
     out = m.render()
-    assert 'huluwa_firewall_read{backend="iptables"} 1' in out
-    assert 'huluwa_firewall_filtering{family="ipv4"} 1' in out
-    assert 'huluwa_firewall_port{family="ipv4",port="22",proto="tcp",sources="203.0.113.7/32",verdict="limited",via="input"} 1' in out
-    assert 'huluwa_firewall_port{family="ipv4",port="8080",proto="tcp",sources="",verdict="open",via="docker"} 1' in out
+    assert 'axioryn_firewall_read{backend="iptables"} 1' in out
+    assert 'axioryn_firewall_filtering{family="ipv4"} 1' in out
+    assert 'axioryn_firewall_port{family="ipv4",port="22",proto="tcp",sources="203.0.113.7/32",verdict="limited",via="input"} 1' in out
+    assert 'axioryn_firewall_port{family="ipv4",port="8080",proto="tcp",sources="",verdict="open",via="docker"} 1' in out
     assert 'action="ACCEPT"' in out and 'ports="443"' in out and 'source="203.0.113.7/32"' in out
     assert "ctstate" not in out and 'ports="68"' in out  # established rule not listed; dhcp client rule is
 
@@ -188,4 +188,4 @@ def test_collect_metrics_and_rules():
 def test_no_firewall_tools():
     m = Metrics()
     fw.collect(m, [("tcp", 22)], run=runner({}))
-    assert "huluwa_firewall_read 0" in m.render()
+    assert "axioryn_firewall_read 0" in m.render()

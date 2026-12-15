@@ -89,22 +89,22 @@ def test_collect_with_a_fake_root(tmp_path, monkeypatch):
     m = Metrics()
     hs.collect({}, m, st, now=10, root=str(root), addresses={"ipv4": 1, "ipv6": 0})
     out = m.render()
-    assert 'huluwa_listen_port{bind="all",port="5432",process="postgres",proto="tcp"} 1' in out
-    assert 'huluwa_listen_port_new_total 0' in out
-    assert 'huluwa_suspicious_process{exe="/tmp/xmrig",process="xmrig",reason="miner"} 1' in out
+    assert 'axioryn_listen_port{bind="all",port="5432",process="postgres",proto="tcp"} 1' in out
+    assert 'axioryn_listen_port_new_total 0' in out
+    assert 'axioryn_suspicious_process{exe="/tmp/xmrig",process="xmrig",reason="miner"} 1' in out
     assert 'reason="pool_port"' in out and 'reason="tmp_exec"' in out
-    assert 'huluwa_uid0_accounts 2' in out and 'huluwa_uid0_account{user="toor"} 1' in out
-    assert 'huluwa_ld_preload_entries 1' in out
-    assert 'huluwa_host_public_address{family="ipv4"} 1' in out
+    assert 'axioryn_uid0_accounts 2' in out and 'axioryn_uid0_account{user="toor"} 1' in out
+    assert 'axioryn_ld_preload_entries 1' in out
+    assert 'axioryn_host_public_address{family="ipv4"} 1' in out
 
     keys.write_text("ssh-ed25519 AAAA a\nssh-rsa BBBB intruder\n")
     monkeypatch.setattr(hs, "sockets", lambda _p: ([("tcp", 5432, "all", "1001"), ("tcp", 6379, "all", "1003")], []))
     m = Metrics()
     hs.collect({}, m, st, now=70, root=str(root), addresses={})
     out = m.render()
-    assert 'huluwa_security_file_changes_total{path="/home/ubuntu/.ssh/authorized_keys"} 1' in out
-    assert 'huluwa_listen_port_new_total 1' in out
-    assert 'huluwa_listen_port_new_timestamp_seconds{port="tcp/6379",process=""} 70' in out
+    assert 'axioryn_security_file_changes_total{path="/home/ubuntu/.ssh/authorized_keys"} 1' in out
+    assert 'axioryn_listen_port_new_total 1' in out
+    assert 'axioryn_listen_port_new_timestamp_seconds{port="tcp/6379",process=""} 70' in out
 
 
 APT = """\
@@ -175,14 +175,14 @@ def test_support_end_and_metrics():
             "cves": ["CVE-2024-%04d" % j for j in range(7)] if i == 0 else []} for i in range(3)]
     vulns.emit(m, rel, {"updates": ups, "metadata_age": 3600, "reboot": True}, False, 99)
     out = m.render()
-    assert 'huluwa_security_updates{severity="important"} 3' in out
-    assert 'huluwa_security_update_cves 7' in out
+    assert 'axioryn_security_updates{severity="important"} 3' in out
+    assert 'axioryn_security_update_cves 7' in out
     assert 'cves="CVE-2024-0000,CVE-2024-0001,CVE-2024-0002,CVE-2024-0003,CVE-2024-0004 +2"' in out
-    assert 'huluwa_reboot_required 1' in out
-    assert 'huluwa_os_info{name="Ubuntu 20.04.6 LTS",os="ubuntu",version="20.04"} 1' in out
+    assert 'axioryn_reboot_required 1' in out
+    assert 'axioryn_os_info{name="Ubuntu 20.04.6 LTS",os="ubuntu",version="20.04"} 1' in out
     m = Metrics()
     vulns.emit(m, {"ID": "arch"}, None, False, 99)
-    assert 'huluwa_security_updates_supported 0' in m.render()
+    assert 'axioryn_security_updates_supported 0' in m.render()
 
 
 def test_key_package_versions():
@@ -231,9 +231,9 @@ def test_trivy_summary_dedupes_and_ranks():
 
 
 def test_trivy_command_uses_server_and_no_host_os_packages():
-    cfg = {"server": "https://titan/trivy", "binary": "/opt/huluwa/bin/trivy", "cache_dir": "/c"}
+    cfg = {"server": "https://titan/trivy", "binary": "/opt/kernelis/bin/trivy", "cache_dir": "/c"}
     fs = app_vulns.command(cfg, "dir", "/srv/app")
-    assert fs[:2] == ["/opt/huluwa/bin/trivy", "fs"] and fs[fs.index("--server") + 1] == "https://titan/trivy"
+    assert fs[:2] == ["/opt/kernelis/bin/trivy", "fs"] and fs[fs.index("--server") + 1] == "https://titan/trivy"
     assert fs[fs.index("--pkg-types") + 1] == "library" and fs[-1] == "/srv/app"
     img = app_vulns.command(cfg, "image", "nginx:1.25")
     assert img[1] == "image" and "--pkg-types" not in img and img[-1] == "nginx:1.25"
@@ -248,10 +248,13 @@ def test_trivy_targets(tmp_path):
     state.write_text('{"repos": {"%s": {"last_seen": 1000}, "/gone": {"last_seen": 1000}}}' % str(app).replace("\\", "\\\\"))
     cfg = {"git_state": str(state), "paths": []}
     exes = ["/usr/bin/python3", "/opt/node/bin/chain-node", "/opt/node/bin/chain-node", "/tmp/x/evil",
-            "/root/tool", "/opt/huluwa/bin/vmagent", str(app) + "/bin/server", "/srv/geth/geth (deleted)"]
+            "/root/tool", "/opt/kernelis/bin/vmagent", str(app) + "/bin/server", "/srv/geth/geth (deleted)"]
     t = app_vulns.targets(cfg, 2000, exes=exes, images=["nginx:1.25"])
     assert t == [("dir", os.path.realpath(str(app))), ("binary", "/opt/node/bin"), ("binary", "/srv/geth"),
                  ("image", "nginx:1.25")]
+    # install.sh passes the agent's own directory (also an install still under its earlier name) and --no-containers
+    t = app_vulns.targets(dict(cfg, agent_root="/srv/agent", images=False), 2000, exes=exes + ["/srv/agent/bin/vmagent"], images=["nginx:1.25"])
+    assert ("binary", "/srv/agent/bin") not in t and not [x for x in t if x[0] == "image"]
 
 
 def test_trivy_collect_rescans_daily_and_keeps_results_on_failure():
@@ -269,8 +272,8 @@ def test_trivy_collect_rescans_daily_and_keeps_results_on_failure():
     m = Metrics()
     app_vulns.collect(cfg, m, st, now=100_000, found=found, scanner=scanner)
     out = m.render()
-    assert 'huluwa_app_vulns{fixable="true",kind="dir",severity="critical",target="/srv/app"} 1' in out
-    assert 'huluwa_app_vuln{fixed="4.17.21",id="CVE-2024-1",installed="4.17.15",kind="dir",package="lodash",severity="critical",target="/srv/app"} 1' in out
+    assert 'axioryn_app_vulns{fixable="true",kind="dir",severity="critical",target="/srv/app"} 1' in out
+    assert 'axioryn_app_vuln{fixed="4.17.21",id="CVE-2024-1",installed="4.17.15",kind="dir",package="lodash",severity="critical",target="/srv/app"} 1' in out
     assert calls == ["/srv/app", "bad:1"]
     m = Metrics()
     app_vulns.collect(cfg, m, st, now=100_000 + 3600, found=found, scanner=scanner)
@@ -278,8 +281,8 @@ def test_trivy_collect_rescans_daily_and_keeps_results_on_failure():
     m = Metrics()
     app_vulns.collect(cfg, m, st, now=100_000 + 90_000, found=found, scanner=scanner)
     out = m.render()
-    assert 'huluwa_app_vulns_scan_ok{kind="image",target="bad:1"} 0' in out
-    assert 'huluwa_app_vulns{fixable="true",kind="image",severity="critical",target="bad:1"} 1' in out  # previous results kept
+    assert 'axioryn_app_vulns_scan_ok{kind="image",target="bad:1"} 0' in out
+    assert 'axioryn_app_vulns{fixable="true",kind="image",severity="critical",target="bad:1"} 1' in out  # previous results kept
     m = Metrics()
     app_vulns.collect(cfg, m, st, now=100_000 + 90_000, found=[("dir", "/srv/app")], scanner=scanner)
     assert "bad:1" not in m.render()  # container gone
@@ -300,7 +303,7 @@ def test_inventory_packages_and_shipping():
                       scanner=lambda k, t: dict(app_vulns.summarize(report)),
                       shipper=lambda k, t, p: shipped.append((k, t, p)))
     assert shipped == [("dir", "/srv/app", [["crates.io", "tokio", "1.0.0"], ["npm", "lodash", "4.17.15"]])]
-    assert 'huluwa_app_packages{kind="dir",target="/srv/app"} 2' in m.render()
+    assert 'axioryn_app_packages{kind="dir",target="/srv/app"} 2' in m.render()
     assert "packages" not in st["results"]["dir|/srv/app"] or st["results"]["dir|/srv/app"]["packages"] == 2
 
     def boom(k, t, p):
@@ -309,4 +312,4 @@ def test_inventory_packages_and_shipping():
     app_vulns.collect({"server": "https://t/trivy"}, m, {}, now=100_000, found=[("dir", "/srv/app")],
                       scanner=lambda k, t: dict(app_vulns.summarize(report)), shipper=boom)
     out = m.render()
-    assert "huluwa_app_inventory_ship_failures 1" in out and 'huluwa_app_vulns_scan_ok{kind="dir",target="/srv/app"} 1' in out
+    assert "axioryn_app_inventory_ship_failures 1" in out and 'axioryn_app_vulns_scan_ok{kind="dir",target="/srv/app"} 1' in out

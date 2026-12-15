@@ -69,26 +69,26 @@ def test_containers():
     m = Metrics()
     dc.collect({}, m, {}, api=fake_api, now=NOW)
     text = m.render()
-    assert "huluwa_docker_up 1" in text
+    assert "axioryn_docker_up 1" in text
     assert "old-thing" not in text
     assert "basicauth" not in text and "secret" not in text  # only whitelisted labels are read
-    info = samples(m, "huluwa_container_info")
+    info = samples(m, "axioryn_container_info")
     assert any('container="web-abc123"' in s and 'group="Shop"' in s and 'service="web"' in s and 'source="coolify"' in s and 'env="production"' in s for s in info)
     assert any('container="db-1"' in s and 'group="billing"' in s and 'service="db"' in s and 'source="compose"' in s for s in info)
     assert any('container="worker"' in s and 'group=""' in s and 'service="worker"' in s and 'restart_policy="no"' in s for s in info)
-    assert 'huluwa_container_state{container="worker",state="exited"} 1' in text
-    assert 'huluwa_container_health{container="db-1",health="unhealthy"} 1' in text
-    assert 'huluwa_container_exit_code{container="worker"} 137' in text
-    assert 'huluwa_container_oom_killed{container="worker"} 1' in text
-    assert 'huluwa_container_finished_timestamp_seconds{container="worker"} %s' % repr(NOW - 600 + 0.123456789) in text
-    assert 'huluwa_container_restarts_total{container="web-abc123"} 1' in text
-    assert 'huluwa_container_cpu_seconds_total{container="web-abc123"} 12.5' in text
-    assert 'huluwa_container_cpu_limit_cores{container="web-abc123"} 1.5' in text
-    assert 'huluwa_container_memory_bytes{container="web-abc123"} %d' % (200 * 2**20) in text
-    assert 'huluwa_container_memory_bytes{container="db-1"} %d' % (60 * 2**20) in text
-    assert 'huluwa_container_memory_limit_bytes{container="web-abc123"} %d' % (512 * 2**20) in text
-    assert 'huluwa_container_network_receive_bytes_total{container="web-abc123"} 1005' in text
-    assert "huluwa_container_exit_code{container=\"web-abc123\"}" not in text  # running: no exit code
+    assert 'axioryn_container_state{container="worker",state="exited"} 1' in text
+    assert 'axioryn_container_health{container="db-1",health="unhealthy"} 1' in text
+    assert 'axioryn_container_exit_code{container="worker"} 137' in text
+    assert 'axioryn_container_oom_killed{container="worker"} 1' in text
+    assert 'axioryn_container_finished_timestamp_seconds{container="worker"} %s' % repr(NOW - 600 + 0.123456789) in text
+    assert 'axioryn_container_restarts_total{container="web-abc123"} 1' in text
+    assert 'axioryn_container_cpu_seconds_total{container="web-abc123"} 12.5' in text
+    assert 'axioryn_container_cpu_limit_cores{container="web-abc123"} 1.5' in text
+    assert 'axioryn_container_memory_bytes{container="web-abc123"} %d' % (200 * 2**20) in text
+    assert 'axioryn_container_memory_bytes{container="db-1"} %d' % (60 * 2**20) in text
+    assert 'axioryn_container_memory_limit_bytes{container="web-abc123"} %d' % (512 * 2**20) in text
+    assert 'axioryn_container_network_receive_bytes_total{container="web-abc123"} 1005' in text
+    assert "axioryn_container_exit_code{container=\"web-abc123\"}" not in text  # running: no exit code
 
 
 def test_no_docker_and_daemon_down(tmp_path):
@@ -100,7 +100,7 @@ def test_no_docker_and_daemon_down(tmp_path):
         raise ConnectionRefusedError()
     m = Metrics()
     dc.collect({}, m, {}, api=broken, now=NOW)
-    assert m.render().splitlines()[-1] == "huluwa_docker_up 0"
+    assert m.render().splitlines()[-1] == "axioryn_docker_up 0"
 
 
 def test_parse_time():

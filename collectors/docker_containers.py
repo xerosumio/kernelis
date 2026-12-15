@@ -11,19 +11,19 @@ secrets such as basic-auth hashes):
   source   coolify | compose | "" (plain docker run)
 
 Metrics (label container = container name):
-  huluwa_docker_up                                  1 the API answered, 0 socket there but no answer
-  huluwa_container_info{container, id, image, group, service, source, env, restart_policy}
-  huluwa_container_state{container, state}          running | exited | restarting | paused | created | dead
-  huluwa_container_health{container, health}        healthy | unhealthy | starting (only with a HEALTHCHECK)
-  huluwa_container_restarts_total{container}        Docker's restart count for this container
-  huluwa_container_exit_code{container}             last exit code (stopped containers)
-  huluwa_container_oom_killed{container}            1 if the last stop was the kernel's OOM killer
-  huluwa_container_started_timestamp_seconds / huluwa_container_finished_timestamp_seconds
-  huluwa_container_cpu_seconds_total{container}     running containers
-  huluwa_container_cpu_limit_cores{container}       only when limited
-  huluwa_container_memory_bytes{container}          working set (usage minus inactive file cache)
-  huluwa_container_memory_limit_bytes{container}    only when limited
-  huluwa_container_network_receive_bytes_total / _transmit_bytes_total{container}
+  axioryn_docker_up                                  1 the API answered, 0 socket there but no answer
+  axioryn_container_info{container, id, image, group, service, source, env, restart_policy}
+  axioryn_container_state{container, state}          running | exited | restarting | paused | created | dead
+  axioryn_container_health{container, health}        healthy | unhealthy | starting (only with a HEALTHCHECK)
+  axioryn_container_restarts_total{container}        Docker's restart count for this container
+  axioryn_container_exit_code{container}             last exit code (stopped containers)
+  axioryn_container_oom_killed{container}            1 if the last stop was the kernel's OOM killer
+  axioryn_container_started_timestamp_seconds / axioryn_container_finished_timestamp_seconds
+  axioryn_container_cpu_seconds_total{container}     running containers
+  axioryn_container_cpu_limit_cores{container}       only when limited
+  axioryn_container_memory_bytes{container}          working set (usage minus inactive file cache)
+  axioryn_container_memory_limit_bytes{container}    only when limited
+  axioryn_container_network_receive_bytes_total / _transmit_bytes_total{container}
 
 Stopped containers are reported for 7 days after they stopped (old leftovers are not).
 """
@@ -126,9 +126,9 @@ def collect(cfg: dict, metrics, state: dict, api=None, now: float | None = None)
     try:
         listed = api("/containers/json?all=1")
     except Exception:  # noqa: BLE001 - daemon down / socket broken: report it, nothing else
-        metrics.add("huluwa_docker_up", 0, "1 if the local Docker API answered.")
+        metrics.add("axioryn_docker_up", 0, "1 if the local Docker API answered.")
         return
-    metrics.add("huluwa_docker_up", 1, "1 if the local Docker API answered.")
+    metrics.add("axioryn_docker_up", 1, "1 if the local Docker API answered.")
 
     def inspect(c):
         try:
@@ -162,38 +162,38 @@ def collect(cfg: dict, metrics, state: dict, api=None, now: float | None = None)
         st = d.get("State") or {}
         g = grouping(name, cfg_.get("Labels"))
         c = {"container": name}
-        metrics.add("huluwa_container_info", 1, "Docker container; group / service from Coolify or docker compose labels.",
+        metrics.add("axioryn_container_info", 1, "Docker container; group / service from Coolify or docker compose labels.",
                     container=name, id=d["Id"][:12], image=cfg_.get("Image", ""),
                     restart_policy=(host.get("RestartPolicy") or {}).get("Name", "") or "no", **g)
         status = st.get("Status", "unknown")
-        metrics.add("huluwa_container_state", 1, "Container state.", state=status, **c)
+        metrics.add("axioryn_container_state", 1, "Container state.", state=status, **c)
         health = (st.get("Health") or {}).get("Status")
         if health:
-            metrics.add("huluwa_container_health", 1, "Container HEALTHCHECK result.", health=health, **c)
-        metrics.add("huluwa_container_restarts_total", d.get("RestartCount", 0), "Restarts Docker made of this container.", "counter", **c)
-        metrics.add("huluwa_container_oom_killed", 1 if st.get("OOMKilled") else 0, "1 if the container was last stopped by the OOM killer.", **c)
+            metrics.add("axioryn_container_health", 1, "Container HEALTHCHECK result.", health=health, **c)
+        metrics.add("axioryn_container_restarts_total", d.get("RestartCount", 0), "Restarts Docker made of this container.", "counter", **c)
+        metrics.add("axioryn_container_oom_killed", 1 if st.get("OOMKilled") else 0, "1 if the container was last stopped by the OOM killer.", **c)
         started, finished = parse_time(st.get("StartedAt")), parse_time(st.get("FinishedAt"))
         if started:
-            metrics.add("huluwa_container_started_timestamp_seconds", started, "Last start of the container.", **c)
+            metrics.add("axioryn_container_started_timestamp_seconds", started, "Last start of the container.", **c)
         if status != "running":
-            metrics.add("huluwa_container_exit_code", st.get("ExitCode", 0), "Exit code of the last run.", **c)
+            metrics.add("axioryn_container_exit_code", st.get("ExitCode", 0), "Exit code of the last run.", **c)
             if finished:
-                metrics.add("huluwa_container_finished_timestamp_seconds", finished, "Last stop of the container.", **c)
+                metrics.add("axioryn_container_finished_timestamp_seconds", finished, "Last stop of the container.", **c)
         if host.get("NanoCpus"):
-            metrics.add("huluwa_container_cpu_limit_cores", host["NanoCpus"] / 1e9, "CPU limit (cores).", **c)
+            metrics.add("axioryn_container_cpu_limit_cores", host["NanoCpus"] / 1e9, "CPU limit (cores).", **c)
         if host.get("Memory"):
-            metrics.add("huluwa_container_memory_limit_bytes", host["Memory"], "Memory limit.", **c)
+            metrics.add("axioryn_container_memory_limit_bytes", host["Memory"], "Memory limit.", **c)
 
         s = samples.get(d["Id"])
         if not s:
             continue
         cpu = ((s.get("cpu_stats") or {}).get("cpu_usage") or {}).get("total_usage")
         if cpu is not None:
-            metrics.add("huluwa_container_cpu_seconds_total", cpu / 1e9, "CPU time used.", "counter", **c)
+            metrics.add("axioryn_container_cpu_seconds_total", cpu / 1e9, "CPU time used.", "counter", **c)
         mem = memory_working_set(s.get("memory_stats") or {})
         if mem is not None:
-            metrics.add("huluwa_container_memory_bytes", mem, "Memory in use (working set, without inactive file cache).", **c)
+            metrics.add("axioryn_container_memory_bytes", mem, "Memory in use (working set, without inactive file cache).", **c)
         nets = s.get("networks") or {}
         if nets:
-            metrics.add("huluwa_container_network_receive_bytes_total", sum(n.get("rx_bytes", 0) for n in nets.values()), "Bytes received.", "counter", **c)
-            metrics.add("huluwa_container_network_transmit_bytes_total", sum(n.get("tx_bytes", 0) for n in nets.values()), "Bytes sent.", "counter", **c)
+            metrics.add("axioryn_container_network_receive_bytes_total", sum(n.get("rx_bytes", 0) for n in nets.values()), "Bytes received.", "counter", **c)
+            metrics.add("axioryn_container_network_transmit_bytes_total", sum(n.get("tx_bytes", 0) for n in nets.values()), "Bytes sent.", "counter", **c)

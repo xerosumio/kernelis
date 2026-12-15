@@ -297,7 +297,7 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
     for proto, port, bind, inode in listening:
         ports[(proto, port, bind, owner.get(inode, ""))] = 1
     for proto, port, bind, process in sorted(ports):
-        metrics.add("huluwa_listen_port", 1, "Listening socket: bind all / public / private / local.",
+        metrics.add("axioryn_listen_port", 1, "Listening socket: bind all / public / private / local.",
                     proto=proto, port=port, bind=bind, process=process)
     known = state.setdefault("listen_known", [])
     new = state.setdefault("listen_new", {"n": 0, "recent": []})
@@ -308,10 +308,10 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
             if not learning:
                 new["n"] += 1
                 new["recent"] = (new["recent"] + [{"port": key, "process": process, "t": now}])[-MAX_RECENT:]
-    metrics.add("huluwa_listen_port_new_total", new["n"],
+    metrics.add("axioryn_listen_port_new_total", new["n"],
                 "Ports that started listening on all / public addresses after the first run.", "counter")
     for r in new["recent"]:
-        metrics.add("huluwa_listen_port_new_timestamp_seconds", r["t"], "Recently new listening ports.",
+        metrics.add("axioryn_listen_port_new_timestamp_seconds", r["t"], "Recently new listening ports.",
                     port=r["port"], process=r["process"])
     if cfg.get("firewall", True):
         exposed = sorted({(proto, port) for proto, port, bind, _ in ports if bind in ("all", "public")})
@@ -321,7 +321,7 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
             traceback.print_exc()
     addrs = addresses if addresses is not None else public_addresses()
     for family, n in sorted(addrs.items()):
-        metrics.add("huluwa_host_public_address", n, "Global (internet) addresses on the network interfaces.",
+        metrics.add("axioryn_host_public_address", n, "Global (internet) addresses on the network interfaces.",
                     family=family)
 
     # processes
@@ -334,13 +334,13 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
         if outdated(p):
             old[p["comm"]] = old.get(p["comm"], 0) + 1
     for (reason, process, exe), n in sorted(found.items()):
-        metrics.add("huluwa_suspicious_process", n, "Processes showing a sign of compromise, by reason.",
+        metrics.add("axioryn_suspicious_process", n, "Processes showing a sign of compromise, by reason.",
                     reason=reason, process=process, exe=exe)
-    metrics.add("huluwa_suspicious_processes", sum(found.values()), "Processes showing a sign of compromise.")
+    metrics.add("axioryn_suspicious_processes", sum(found.values()), "Processes showing a sign of compromise.")
     for process, n in sorted(old.items()):
-        metrics.add("huluwa_processes_outdated_binary", n, "Processes running a binary an update replaced.",
+        metrics.add("axioryn_processes_outdated_binary", n, "Processes running a binary an update replaced.",
                     process=process)
-    metrics.add("huluwa_processes", len(procs), "Processes seen.")
+    metrics.add("axioryn_processes", len(procs), "Processes seen.")
 
     # files
     files = state.setdefault("files", {})
@@ -348,16 +348,16 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
     hashes = {k: v for k, v in hashes.items() if v is not None}
     track_files(files, hashes, now, learning)
     for path, c in sorted(files.get("changes", {}).items()):
-        metrics.add("huluwa_security_file_changes_total", c["n"], "Changes of a security-relevant file.", "counter",
+        metrics.add("axioryn_security_file_changes_total", c["n"], "Changes of a security-relevant file.", "counter",
                     path=path)
-        metrics.add("huluwa_security_file_last_change_timestamp_seconds", c["t"],
+        metrics.add("axioryn_security_file_last_change_timestamp_seconds", c["t"],
                     "Last change of a security-relevant file.", path=path)
-    metrics.add("huluwa_security_files_watched", len(hashes), "Security-relevant files watched.")
+    metrics.add("axioryn_security_files_watched", len(hashes), "Security-relevant files watched.")
     users = passwd(_read(os.path.join(root, "etc/passwd")) or "")
     uid0 = [u["name"] for u in users if u["uid"] == "0"]
-    metrics.add("huluwa_uid0_accounts", len(uid0), "Accounts with uid 0 (root is one).")
+    metrics.add("axioryn_uid0_accounts", len(uid0), "Accounts with uid 0 (root is one).")
     for name in uid0:
         if name != "root":
-            metrics.add("huluwa_uid0_account", 1, "Accounts other than root with uid 0.", user=name)
-    metrics.add("huluwa_ld_preload_entries", ld_preload_entries(root), "Libraries in /etc/ld.so.preload.")
+            metrics.add("axioryn_uid0_account", 1, "Accounts other than root with uid 0.", user=name)
+    metrics.add("axioryn_ld_preload_entries", ld_preload_entries(root), "Libraries in /etc/ld.so.preload.")
     state["initialized"] = True

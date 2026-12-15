@@ -2,8 +2,9 @@
 """farsight (千里眼) collector runner.
 
 Runs every minute from a systemd timer. Each collector writes its own
-node_exporter textfile (<textfile_dir>/huluwa_<name>.prom); node_exporter
-serves them and the local vmagent ships them to titan, labelled asset_id.
+node_exporter textfile (<textfile_dir>/axioryn_<name>.prom); node_exporter
+serves them and the local vmagent ships them to titan, labelled asset_id. A collector
+turned off (install.sh --no-ssh, --no-containers, ...) has its file removed, so nothing stale is sent.
 
   run.py [-c /etc/kernelis/farsight.json] [--only git_version] [--print]
   run.py -c farsight.json --preview DIR     run once into DIR and show what would be sent; sends nothing
@@ -55,18 +56,22 @@ SLOW = {"vulns", "app_vulns"}
 def agent_metrics(cfg: dict) -> Metrics:
     """Agent version, plus the server's self-reported inventory when --project was given.
 
-    titan turns huluwa_agent_asset_info into huluwa_asset_info for servers no cloud adapter
-    reports (on-prem, other clouds); where gourd reads the cloud tags, those win."""
+    titan turns axioryn_agent_asset_info into axioryn_asset_info for servers no cloud adapter
+    reports (on-prem, other clouds); where gourd reads the cloud tags, those win.
+    axioryn_agent_legacy_layout: the install still runs from the directories of the agent's earlier
+    name (install.sh could not move them); the compatibility code in install.sh stays until none does."""
     m = Metrics()
-    m.add("huluwa_agent_info", 1, "farsight agent version (hash of the collector files).",
+    m.add("axioryn_agent_info", 1, "Kernelis agent version (hash of the collector files).",
           version=cfg.get("agent_version") or "unknown")
+    if cfg.get("legacy_layout"):
+        m.add("axioryn_agent_legacy_layout", 1, "1 if the agent still runs from the directories of its earlier name.")
     a = cfg.get("asset") or {}
     if a.get("project"):
         labels = dict(project=a["project"], role=(a.get("role") or "").lower(), env=(a.get("env") or "").lower(),
                       name=a.get("name") or socket.gethostname(), app=a.get("app") or "")
         if a.get("probe"):
             labels["probe"] = a["probe"]  # address titan probes (install.sh --probe)
-        m.add("huluwa_agent_asset_info", 1, "Inventory reported by the agent itself (install.sh --project ...).", **labels)
+        m.add("axioryn_agent_asset_info", 1, "Inventory reported by the agent itself (install.sh --project ...).", **labels)
     return m
 
 
@@ -92,12 +97,19 @@ def main(argv=None) -> int:
         if args.print:
             sys.stdout.write(m.render())
         else:
-            write_atomic(os.path.join(textfile_dir, "huluwa_agent.prom"), m.render())
+            write_atomic(os.path.join(textfile_dir, "axioryn_agent.prom"), m.render())
     for name, (section, fn) in COLLECTORS.items():
-        if (args.only and name not in args.only) or (not args.only and name in SLOW):
+        if args.only and name not in args.only:
             continue
         sub = cfg.get(section)
         if sub is None or sub.get("enabled") is False:
+            if not args.print:  # turned off: what it wrote before is not sent any more
+                try:
+                    os.unlink(os.path.join(textfile_dir, "axioryn_%s.prom" % name))
+                except OSError:
+                    pass
+            continue
+        if not args.only and name in SLOW:
             continue
         m = Metrics()
         state_path = os.path.join(state_dir, name + ".json")
@@ -111,14 +123,14 @@ def main(argv=None) -> int:
         except Exception:  # noqa: BLE001 - one collector failing must not stop the others
             traceback.print_exc()
             ok, rc = 0, 1
-        m.add("huluwa_collector_success", ok, "1 if the farsight collector's last run succeeded.", collector=name)
-        m.add("huluwa_collector_duration_seconds", time.time() - start, "Collector run time.", collector=name)
-        m.add("huluwa_collector_last_run_timestamp_seconds", time.time(), "Collector last run.", collector=name)
+        m.add("axioryn_collector_success", ok, "1 if the collector's last run succeeded.", collector=name)
+        m.add("axioryn_collector_duration_seconds", time.time() - start, "Collector run time.", collector=name)
+        m.add("axioryn_collector_last_run_timestamp_seconds", time.time(), "Collector last run.", collector=name)
         text = m.render()
         if args.print:
             sys.stdout.write(text)
         else:
-            write_atomic(os.path.join(textfile_dir, "huluwa_%s.prom" % name), text)
+            write_atomic(os.path.join(textfile_dir, "axioryn_%s.prom" % name), text)
     return rc
 
 
@@ -206,7 +218,7 @@ def preview(cfg: dict, out: str, only=None, full: bool = False) -> int:
     if trivy_on and (not only or "app_vulns" in only):
         w("\n-- app_vulns: not run in the preview (needs the platform's vulnerability database). Once a day it sends the\n"
           "   names and versions of the packages found in app dependencies and running images, and gets back the\n"
-          "   vulnerabilities; metrics huluwa_app_vulns / huluwa_app_vuln. --no-trivy turns it off.\n")
+          "   vulnerabilities; metrics axioryn_app_vulns / axioryn_app_vuln. --no-trivy turns it off.\n")
     w("\nTotal: %d series from the collectors, %d KB uncompressed per scrape.\n" % (total_series, total_bytes // 1024 + 1))
     w("Plus node_exporter's standard host metrics (node_cpu_*, node_memory_*, node_filesystem_*, node_disk_*,\n"
       "node_network_*, node_load*, ...: CPU, memory, disks, network; no file contents, no process arguments).\n")

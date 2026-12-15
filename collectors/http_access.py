@@ -281,11 +281,11 @@ def emit_clients(st: dict, metrics, now: float) -> None:
                 t = total.setdefault(ip, [0, 0])
                 t[0] += n
                 t[1] = max(t[1], last)
-        metrics.add("huluwa_http_clients", len(total), "Distinct client IPs in the last 24h per app.", app=app)
+        metrics.add("axioryn_http_clients", len(total), "Distinct client IPs in the last 24h per app.", app=app)
         top = sorted(total.items(), key=lambda kv: (-kv[1][0], kv[0]))[:TOP_CLIENTS]
         for ip, (n, last) in top:
-            metrics.add("huluwa_http_client_requests", n, "Requests in the last 24h from the top client IPs per app.", app=app, client_ip=ip)
-            metrics.add("huluwa_http_client_last_seen_timestamp_seconds", int(last), "Last request from this client IP.", app=app, client_ip=ip)
+            metrics.add("axioryn_http_client_requests", n, "Requests in the last 24h from the top client IPs per app.", app=app, client_ip=ip)
+            metrics.add("axioryn_http_client_last_seen_timestamp_seconds", int(last), "Last request from this client IP.", app=app, client_ip=ip)
 
 
 # ---------------------------------------------------------------- sources
@@ -476,16 +476,16 @@ def emit(st: dict, metrics) -> None:
         app, method, route = key.split("\t")
         lb = {"app": app, "method": method, "route": route}
         for sclass, n in sorted(s["req"].items()):
-            metrics.add("huluwa_http_requests_total", n, "HTTP requests by app, method, normalized route and status class.",
+            metrics.add("axioryn_http_requests_total", n, "HTTP requests by app, method, normalized route and status class.",
                         "counter", status=sclass, **lb)
-        metrics.add("huluwa_http_response_bytes_total", s["bytes"], "Response bytes sent.", "counter", **lb)
+        metrics.add("axioryn_http_response_bytes_total", s["bytes"], "Response bytes sent.", "counter", **lb)
         if s["dur_count"]:
             for i, b in enumerate(BUCKETS):
-                metrics.add("huluwa_http_request_duration_seconds_bucket", s["buckets"][i],
+                metrics.add("axioryn_http_request_duration_seconds_bucket", s["buckets"][i],
                             "Request time histogram (from the access log).", "counter", le=repr(b), **lb)
-            metrics.add("huluwa_http_request_duration_seconds_bucket", s["dur_count"], "", "counter", le="+Inf", **lb)
-            metrics.add("huluwa_http_request_duration_seconds_sum", round(s["dur_sum"], 6), "Total request time.", "counter", **lb)
-            metrics.add("huluwa_http_request_duration_seconds_count", s["dur_count"], "Requests with a request time.", "counter", **lb)
+            metrics.add("axioryn_http_request_duration_seconds_bucket", s["dur_count"], "", "counter", le="+Inf", **lb)
+            metrics.add("axioryn_http_request_duration_seconds_sum", round(s["dur_sum"], 6), "Total request time.", "counter", **lb)
+            metrics.add("axioryn_http_request_duration_seconds_count", s["dur_count"], "Requests with a request time.", "counter", **lb)
 
 
 def collect(cfg: dict, metrics, state: dict, now=None, lines_by_app=None, sources=None) -> None:
@@ -500,10 +500,10 @@ def collect(cfg: dict, metrics, state: dict, now=None, lines_by_app=None, source
             seen[app] = now
     emit(state, metrics)
     emit_clients(state, metrics, now)
-    metrics.add("huluwa_http_access_logs", len(sources), "Access log sources being read (files, proxy containers, journald units).")
+    metrics.add("axioryn_http_access_logs", len(sources), "Access log sources being read (files, proxy containers, journald units).")
     for s in sources:
-        metrics.add("huluwa_http_access_source", 1, "An access log source: the proxy it belongs to and where it is read.",
+        metrics.add("axioryn_http_access_source", 1, "An access log source: the proxy it belongs to and where it is read.",
                     app=s["app"], proxy=s["proxy"], source=s["kind"])
         if s["app"] in seen:
-            metrics.add("huluwa_http_access_last_request_timestamp_seconds", int(seen[s["app"]]),
+            metrics.add("axioryn_http_access_last_request_timestamp_seconds", int(seen[s["app"]]),
                         "Last request counted from this app's access log (none yet: the proxy may not log requests).", app=s["app"])

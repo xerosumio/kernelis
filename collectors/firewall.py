@@ -542,20 +542,20 @@ def collect(metrics, listening: list, run=_run) -> None:
     """Called by host_security with [(proto, port)] listening on all / public addresses."""
     rules = read_rules(run)
     if not rules["backends"]:
-        metrics.add("huluwa_firewall_read", 0, "1 when the host firewall rules could be read.")
+        metrics.add("axioryn_firewall_read", 0, "1 when the host firewall rules could be read.")
         return
-    metrics.add("huluwa_firewall_read", 1, "1 when the host firewall rules could be read.",
+    metrics.add("axioryn_firewall_read", 1, "1 when the host firewall rules could be read.",
                 backend="+".join(rules["backends"]))
     result = evaluate(rules, listening)
     for family, on in sorted(result["filtering"].items()):
-        metrics.add("huluwa_firewall_filtering", 1 if on else 0,
+        metrics.add("axioryn_firewall_filtering", 1 if on else 0,
                     "1 when the host firewall drops new inbound connections by default.", family=family)
     for p in result["ports"]:
-        metrics.add("huluwa_firewall_port", 1,
+        metrics.add("axioryn_firewall_port", 1,
                     "What a new connection from the internet gets at the host firewall: open / limited / blocked.",
                     family=p["family"], proto=p["proto"], port=p["port"], verdict=p["verdict"],
                     sources=",".join(p["sources"])[:200], via=p["via"])
     for i, r in enumerate(result["rules"]):
-        metrics.add("huluwa_firewall_rule", 1, "Host firewall rules for new inbound connections (input path).",
+        metrics.add("axioryn_firewall_rule", 1, "Host firewall rules for new inbound connections (input path).",
                     n=i, family=r["family"], chain=r["chain"], action=r["action"], proto=r["proto"], ports=r["ports"],
                     source=r["source"], iface=r["iface"], comment=r["comment"], conditional=str(r["cond"]).lower())
