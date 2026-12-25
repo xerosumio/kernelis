@@ -2,8 +2,9 @@
 
 From the TCP connection tables (/proc/<pid>/net/tcp, tcp6) of the host and of every container
 (each container has its own network namespace, so each table is read once, through one of its
-processes), and the socket -> process map host_security already builds. Nothing is captured or
-decoded: only who is connected to which address and port, counted.
+processes), and the socket -> process map host_security already builds. Only who is connected to
+which address and port, counted; and the names the public addresses were looked up by, which
+connwatch.py reads from the DNS answers. Nothing else of the traffic is read.
 
 Counted: connections open now (ESTABLISHED) and those closed within about the last minute (still
 in TIME_WAIT / closing on one side), so short ones (a proxy that opens one connection per request)
@@ -28,6 +29,7 @@ Metrics (container = Docker id, 12 characters; "" = the host):
   axioryn_conn_out{process, container, peer_ip, peer_port, peer_process, peer_container}
                   connections; peer_ip "local" = on this host, then peer_process / peer_container
   axioryn_conn_in{process, container, port, peer}       connections; peer = private address or "internet"
+  axioryn_peer_name{peer_ip, domain}                     1; a name a public peer of axioryn_conn_out was looked up by
   axioryn_conn_tables                                    connection tables read (host + containers)
   axioryn_conn_truncated                                 1 = a limit was hit: the counts are partial
 
@@ -50,6 +52,8 @@ TIME_BUDGET = 2.0
 MAX_OUT = 300
 MAX_IN = 200
 MAX_PUBLIC_OUT = 30
+MAX_NAMES = 3  # names per public peer
+NAMES_AGE = 600  # a file connwatch has not written for so long: its names are not used
 TCP_LISTEN, TCP_ESTABLISHED = "0A", "01"
 # FIN_WAIT1/2, TIME_WAIT, CLOSE_WAIT, LAST_ACK, CLOSING: closed or closing, kept a while by the kernel
 TCP_CLOSED = {"04", "05", "06", "08", "09", "0B"}
@@ -234,6 +238,20 @@ def remembered(state: dict | None, watch_file: str | None, now: float) -> dict:
     return seen
 
 
+def peer_names(watch_file: str | None, ips: set, now: float) -> dict:
+    """address -> the names it was looked up by (connwatch.py), of these addresses only."""
+    if not watch_file:
+        return {}
+    try:
+        with open(watch_file, encoding="utf-8") as f:
+            data = json.load(f)
+        if now - data["t"] > NAMES_AGE:
+            return {}
+        return {ip: sorted(names)[:MAX_NAMES] for ip, names in (data.get("names") or {}).items() if ip in ips}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return {}
+
+
 def limit(out: dict, inbound: dict) -> tuple:
     """Public peers beyond the busiest MAX_PUBLIC_OUT become "internet"; at most MAX_OUT / MAX_IN series."""
     public: dict = {}
@@ -269,6 +287,10 @@ def collect(metrics, procs: list, parse, proc: str = "/proc", state: dict | None
     for (p, c, ip, port, pp, pc), n in sorted(out.items()):
         metrics.add("axioryn_conn_out", n, "TCP connections this side opened (open now or closed in the last minute), by peer (service map).",
                     process=p, container=c, peer_ip=ip, peer_port=port, peer_process=pp, peer_container=pc)
+    for ip, names in sorted(peer_names(watch_file, {k[2] for k in out}, now).items()):
+        for domain in names:
+            metrics.add("axioryn_peer_name", 1, "Names the public addresses this server calls were looked up by, from the DNS answers it got (service map).",
+                        peer_ip=ip, domain=domain)
     for (p, c, port, peer), n in sorted(inbound.items()):
         metrics.add("axioryn_conn_in", n, "TCP connections to a port this side listens on (open now or closed in the last minute), by peer (service map).",
                     process=p, container=c, port=port, peer=peer)

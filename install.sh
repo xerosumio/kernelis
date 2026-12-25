@@ -25,7 +25,8 @@
 #   collectors     every 60s        git versions, SSH logins, local backups, kernelis-collectors.timer
 #                                   API requests, error logs of every app, listening ports, suspicious
 #                                   processes, changes of security files (python3, stdlib)
-#   connwatch      every 2s         which process opened each outbound connection (service map)
+#   connwatch      every 2s         which process opened each outbound connection, and the names of the
+#                                   public addresses called, from DNS answers (service map)
 #                  every 6h         pending security updates, OS support end, kernelis-vulns.timer
 #                                   reboot needed; once a day: vulnerabilities in app dependencies
 #                                   (Trivy client; container images with --scan-images; the database
@@ -646,7 +647,8 @@ TimeoutStartSec=120
 EOF
 
   # which process opened each outbound connection, every 2 s (connwatch.py): names closed
-  # connections and short programs (apt, curl ...) on the service map; part of the security
+  # connections and short programs (apt, curl ...) on the service map, and reads the names of the
+  # public addresses called from the DNS answers (a packet socket, UDP port 53 only); part of the security
   # collector, so it runs with security and containers on (see "connections" in farsight.json)
   write_unit kernelis-connwatch.service <<EOF
 [Unit]
@@ -1101,7 +1103,7 @@ print(json.dumps({
     # listening ports, suspicious processes, security files (every minute); security updates
     # (vulns: every 6 hours, kernelis-vulns.timer)
     # connections (service map: who is connected to whom, counted from the TCP tables of the host and
-    # its containers; no payload): off with --no-containers (so also with --profile minimal)
+    # its containers, and the names of the public addresses called, from DNS answers): off with --no-containers (so also with --profile minimal)
     "security": {"enabled": not no_security, "connections": not no_containers,
                  # where kernelis-connwatch.service writes: the state directory of this install
                  "connwatch_file": var + "/state/connwatch.json"},
@@ -1494,7 +1496,7 @@ systemd units (/etc/systemd/system), all inside kernelis.slice
   kernelis-collectors.timer           on (every minute)
   kernelis-vulns.timer                $(onoff "$sec_on" --no-security) (every 6 hours; Trivy once a day: $(onoff "$trivy" "--no-trivy / --no-security"))
   kernelis-update.timer               $(onoff "$upd_on" --no-auto-update) (once a day)
-  kernelis-connwatch.service          $(onoff "$conn_on" "--no-containers / --no-security") (every 2 s: which process opened each connection)
+  kernelis-connwatch.service          $(onoff "$conn_on" "--no-containers / --no-security") (every 2 s: which process opened each connection; names of the public addresses called, from DNS answers)
 
 Local ports (127.0.0.1 only; nothing listens on a public address, nothing connects in)
   $NODE_EXPORTER_PORT   node_exporter

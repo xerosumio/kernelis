@@ -14,15 +14,26 @@ a peer not seen in the last KEEP seconds (a proxy's upstream connections, new ev
 the same peers and are named from those). Runs inside kernelis.slice with its own CPU and
 memory limit.
 
+Names of the public addresses the server calls ("cluster0.abcde.mongodb.net", not only its address):
+from the DNS answers that arrive on this host (its own lookups and its containers'). A packet socket
+with a kernel filter hands over UDP packets from port 53 and nothing else; of an answer, the name
+asked for and its addresses are read. A name is written to the file, and sent, only when the server
+has a connection to one of its addresses; the others stay in memory and are forgotten after an hour.
+Not seen: lookups over TLS or HTTPS (DoT, DoH) and over TCP, answers a program or resolver had kept,
+and connections opened before this service first ran (named when they are opened again).
+
   connwatch.py --out /var/lib/kernelis/state/connwatch.json [--every 2]
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import re
+import socket
+import struct
 import sys
 import time
 
@@ -40,6 +51,34 @@ MAX_KNOWN = 20_000
 SCAN_BUDGET = 0.5  # seconds of socket scanning per tick at most
 SOCKET = re.compile(r"socket:\[(\d+)\]$")
 
+NAME_KEEP = 3600  # seconds a name is remembered without a connection to its address
+NAMES_PER_IP = 3  # one address can serve many names (a CDN)
+MAX_NAME_IPS = 5_000
+TABLE_MAX = 4_000_000  # about 27,000 connections
+MAX_DNS = 300  # answers read per tick at most; the rest waits in the socket's buffer or is dropped there
+HOSTNAME = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+")
+ETH_P_ALL, SO_ATTACH_FILTER = 0x0003, 26
+# classic BPF over the packet from its IP header on: UDP from port 53, IPv4 (not a later fragment) or IPv6
+DNS_FILTER = [
+    (0x30, 0, 0, 0),        #  0 A = byte 0
+    (0x54, 0, 0, 0xF0),     #  1 A &= 0xf0 (the IP version)
+    (0x15, 0, 7, 0x40),     #  2 IPv4? else 10
+    (0x30, 0, 0, 9),        #  3 A = protocol
+    (0x15, 0, 10, 17),      #  4 UDP? else drop
+    (0x28, 0, 0, 6),        #  5 A = flags and fragment offset
+    (0x45, 8, 0, 0x1FFF),   #  6 a later fragment: drop
+    (0xB1, 0, 0, 0),        #  7 X = length of the IP header
+    (0x48, 0, 0, 0),        #  8 A = source port
+    (0x05, 0, 0, 4),        #  9 go to 14
+    (0x15, 0, 4, 0x60),     # 10 IPv6? else drop
+    (0x30, 0, 0, 6),        # 11 A = next header
+    (0x15, 0, 2, 17),       # 12 UDP? else drop
+    (0x28, 0, 0, 40),       # 13 A = source port
+    (0x15, 1, 0, 53),       # 14 port 53: take it
+    (0x06, 0, 0, 0),        # 15 drop
+    (0x06, 0, 0, 65535),    # 16 take
+]
+
 
 def _read(path: str, binary: bool = False):
     try:
@@ -48,6 +87,15 @@ def _read(path: str, binary: bool = False):
         return data if binary else data.decode("utf-8", "replace")
     except OSError:
         return None
+
+
+def _read_all(path: str) -> str:
+    """A whole connection table (`_read` stops at 64 KB), at most TABLE_MAX of it."""
+    try:
+        with open(path, encoding="ascii", errors="replace") as f:
+            return f.read(TABLE_MAX)
+    except OSError:
+        return ""
 
 
 def namespaces(proc: str = "/proc") -> dict:
@@ -144,6 +192,163 @@ def owners(inodes: set, proc: str = "/proc", now=time.monotonic) -> dict:
     return found
 
 
+def dns_socket():
+    """A packet socket that gets the DNS answers seen on any interface, or None where that is not possible."""
+    s = None
+    try:
+        # not bound: it hears every interface (Python's bind wants the name of one)
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(ETH_P_ALL))
+        code = b"".join(struct.pack("HBBI", *i) for i in DNS_FILTER)
+        buf = ctypes.create_string_buffer(code, len(code))
+        s.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, struct.pack("HP", len(DNS_FILTER), ctypes.addressof(buf)))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        s.setblocking(False)
+        for _ in range(10_000):  # what arrived before the filter was on
+            try:
+                s.recv(1)
+            except BlockingIOError:
+                break
+        return s
+    except Exception as e:  # noqa: BLE001 - without names the rest goes on as before
+        if s is not None:
+            s.close()
+        print("connwatch: no names from DNS answers: %s" % e, file=sys.stderr)
+        return None
+
+
+def udp_payload(pkt: bytes) -> bytes:
+    """What a UDP packet carries, from its IP header on."""
+    return pkt[((pkt[0] & 0x0F) * 4 if pkt[0] >> 4 == 4 else 40) + 8:] if pkt else b""
+
+
+def _dns_name(msg: bytes, at: int) -> tuple:
+    """(name, where the next field starts); a name may end in a pointer to an earlier one."""
+    parts, end, jumps = [], None, 0
+    while True:
+        n = msg[at]
+        if n >= 0xC0:
+            end = at + 2 if end is None else end
+            at = (n & 0x3F) << 8 | msg[at + 1]
+            jumps += 1
+            if jumps > 10:
+                raise ValueError("pointer loop")
+        elif n == 0:
+            return ".".join(parts), at + 1 if end is None else end
+        elif n > 63 or len(parts) > 127:
+            raise ValueError("not a name")
+        else:
+            parts.append(msg[at + 1:at + 1 + n].decode("ascii"))
+            at += 1 + n
+
+
+def dns_answer(msg: bytes) -> tuple:
+    """(name asked for, its addresses) of a DNS answer to an A / AAAA question; ("", []) for anything else.
+    The addresses at the end of a chain of aliases (CNAME) are the name's too."""
+    ips: list = []
+    name = ""
+    try:
+        _id, flags, questions, answers = struct.unpack_from("!4H", msg)
+        if not flags & 0x8000 or flags & 0x000F or questions != 1 or not answers:
+            return "", []
+        asked, at = _dns_name(msg, 12)
+        kind, _class = struct.unpack_from("!2H", msg, at)
+        asked = asked.lower()
+        if kind not in (1, 28) or len(asked) > 253 or not HOSTNAME.fullmatch(asked):
+            return "", []
+        name = asked
+        at += 4
+        for _ in range(min(answers, 64)):
+            _owner, at = _dns_name(msg, at)
+            rtype, _class, _ttl, size = struct.unpack_from("!2HIH", msg, at)
+            data = msg[at + 10:at + 10 + size]
+            at += 10 + size
+            if rtype == 1 and len(data) == 4:
+                ips.append(socket.inet_ntop(socket.AF_INET, data))
+            elif rtype == 28 and len(data) == 16:
+                ips.append(socket.inet_ntop(socket.AF_INET6, data))
+    except (struct.error, IndexError, ValueError):
+        pass  # cut off or not DNS: what was read so far
+    return (name, ips) if ips else ("", [])
+
+
+def public(ip: str) -> bool:
+    a = connections._ip(ip)
+    return a is not None and not (connections._internal(a) or a.is_loopback or a.is_unspecified or a.is_multicast)
+
+
+def called(text: str) -> set:
+    """The remote addresses (raw hex) of a table's outbound connections, open or closed in the last minute."""
+    rows, listen = [], set()
+    for line in text.splitlines()[1:]:
+        f = line.split(None, 4)
+        if len(f) < 5:
+            continue
+        if f[3] == "0A":
+            listen.add(f[1].rsplit(":", 1)[1])
+        elif f[3] == "01" or f[3] in connections.TCP_CLOSED:
+            rows.append((f[1].rsplit(":", 1)[1], f[2].rsplit(":", 1)[0]))
+    return {remote for port, remote in rows if port not in listen}
+
+
+class Names:
+    """Which names the public addresses this server calls were looked up by."""
+
+    def __init__(self, sock=None):
+        self.sock = sock
+        self.heard: dict = {}  # address -> {name: last answer}
+        self.linked: dict = {}  # address -> last seen connected
+
+    def load(self, path: str) -> None:
+        """What the previous run wrote: connections that stay open across a restart keep their name."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            for ip, names in (data.get("names") or {}).items():
+                self.heard[ip] = {str(n): float(t) for n, t in names.items()}
+                self.linked[ip] = float(data["t"])
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            pass
+
+    def drain(self, now: float) -> None:
+        """Read the answers that arrived since the last tick."""
+        for _ in range(MAX_DNS if self.sock else 0):
+            try:
+                pkt = self.sock.recv(4096)
+            except OSError:  # nothing more (or an interface went down)
+                return
+            self.hear(*dns_answer(udp_payload(pkt)), now)
+
+    def hear(self, name: str, ips: list, now: float) -> None:
+        for ip in ips:
+            if not public(ip):
+                continue
+            names = self.heard.setdefault(ip, {})
+            if name not in names and len(names) >= NAMES_PER_IP:
+                # the names it has stay while they are looked up, so the ones shown do not change all the time
+                oldest = min(names, key=names.get)
+                if now - names[oldest] <= NAME_KEEP:
+                    continue
+                del names[oldest]
+            names[name] = now
+
+    def link(self, nss: dict, proc: str, now: float) -> None:
+        """Note which addresses are called now, and forget the names of those not called for NAME_KEEP."""
+        for info in nss.values():
+            for table in ("tcp", "tcp6"):
+                for remote in called(_read_all(os.path.join(proc, str(info["pid"]), "net", table))):
+                    ip = endpoint(remote + ":0")[0]
+                    if ip in self.heard:
+                        self.linked[ip] = now
+        last = {ip: max(self.linked.get(ip, 0), max(names.values(), default=0)) for ip, names in self.heard.items()}
+        keep = sorted((ip for ip in last if now - last[ip] <= NAME_KEEP), key=lambda ip: (ip not in self.linked, -last[ip]))[:MAX_NAME_IPS]
+        self.heard = {ip: self.heard[ip] for ip in keep}
+        self.linked = {ip: t for ip, t in self.linked.items() if ip in self.heard and now - t <= NAME_KEEP}
+
+    def known(self) -> dict:
+        """Only the addresses this server has called: what is written to the file."""
+        return {ip: self.heard[ip] for ip in self.linked if ip in self.heard}
+
+
 class Watch:
     def __init__(self, proc: str = "/proc"):
         self.proc = proc
@@ -205,10 +410,10 @@ class Watch:
             self.known = dict(sorted(self.known.items(), key=lambda kv: -kv[1][2])[:MAX_KNOWN])
 
 
-def write(path: str, known: dict, now: float) -> None:
+def write(path: str, known: dict, now: float, names: dict | None = None) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"t": now, "conns": known}, f, separators=(",", ":"))
+        json.dump({"t": now, "conns": known, **({"names": names} if names else {})}, f, separators=(",", ":"))
     os.replace(tmp, path)
 
 
@@ -219,13 +424,24 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     w = Watch()
+    names = Names(dns_socket())
+    names.load(args.out)
     wrote = 0.0
     while True:
         mono = time.monotonic()
         try:
             w.tick(time.time(), mono)
-            if mono - wrote >= WRITE_EVERY:
-                write(args.out, w.known, time.time())
+            due = mono - wrote >= WRITE_EVERY
+            known = {}
+            try:
+                names.drain(time.time())
+                if due:
+                    names.link(w.nss, w.proc, time.time())
+                    known = names.known()
+            except Exception as e:  # noqa: BLE001 - the connections' processes do not depend on the names
+                print("connwatch: names: %s" % e, file=sys.stderr)
+            if due:
+                write(args.out, w.known, time.time(), known)
                 wrote = mono
         except Exception as e:  # noqa: BLE001 - keep watching; systemd restarts it if it dies anyway
             print("connwatch: %s" % e, file=sys.stderr)

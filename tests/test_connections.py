@@ -212,6 +212,17 @@ def test_connwatch_file_is_read(tmp_path):
     assert cn.remembered({}, str(f), 150) == {}
 
 
+def test_names_of_public_peers(tmp_path):
+    f = tmp_path / "connwatch.json"
+    f.write_text('{"t": 100, "conns": {}, "names": {"198.51.100.7": {"b.example.com": 90, "a.example.com": 80}, "198.51.100.9": {"c.example.com": 90}}}')
+    assert cn.peer_names(str(f), {"198.51.100.7", "local"}, 150) == {"198.51.100.7": ["a.example.com", "b.example.com"]}
+    assert cn.peer_names(str(f), {"198.51.100.7"}, 101 + cn.NAMES_AGE) == {}  # connwatch stopped
+    f.write_text('{"t": 100, "conns": {}}')  # an older connwatch
+    assert cn.peer_names(str(f), {"198.51.100.7"}, 150) == {}
+    f.write_text("[]")
+    assert cn.peer_names(str(f), {"198.51.100.7"}, 150) == {} and cn.peer_names(None, set(), 1) == {}
+
+
 def test_host_security_reads_the_configured_connwatch_file(monkeypatch):
     """The file comes from the install's config (the old layout has another directory), not a fixed path."""
     import host_security
