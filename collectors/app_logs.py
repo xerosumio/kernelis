@@ -252,6 +252,23 @@ SYSTEM_AGENTS = re.compile(
     r"snap\.amazon-ssm-agent\..*|amazon-ssm-agen.*|ssm-agent-worker|ssm-session-worker|amazon-cloudwatch-agent|"
     r"snapd|cloud-init|cloud-config|cloud-final|google-guest-agent|google_guest_agent|google_osconfig_agent|"
     r"walinuxagent|waagent|hostguard|uniagent|aliyun-service|AliYunDun.*|qemu-guest-agent|ec2-instance-connect")
+# Harmless OS noise logged as errors: (program, in the app name or the line) + what the line says.
+# Each would be a "new kind of error" on every server running it.
+KNOWN_NOISE = [
+    # Ubuntu's networkd-dispatcher asks for the status of a Docker veth interface that Docker has
+    # already removed ("Failed to get interface "veth1a2b3c4" status", "Interface ... not found")
+    (re.compile(r"networkd-dispatcher"), re.compile(r"\bveth[0-9a-f]{5,}\b")),
+    # nginx logs a request for a file that does not exist as [error]: every internet scanner trying a
+    # new path ("/___proxy_subdomain_whm/login", "/.env") would be a new kind of error. The request
+    # itself is in the access logs and the attack checks.
+    (re.compile(r"nginx"), re.compile(r'\[error\].*(?:" is not found|open\(\) ".*" failed) \(2: No such file or directory\).*\bclient: ')),
+]
+
+
+def known_noise(app: str, text: str) -> bool:
+    return any((who.search(app) or who.search(text)) and what.search(text) for who, what in KNOWN_NOISE)
+
+
 LOGISH = re.compile(r"(?:\.log|\.out|\.err|\.log\.\d+)$|/logs?/[^/]+$", re.I)
 SKIP_PATH = re.compile(r"^/(?:proc|sys|dev|run/systemd)/|^/var/log/journal/|^/var/lib/docker/containers/|"
                        r"^/var/lib/kernelis/|\.(?:gz|zst|xz|bz2|zip)$|access[^/]*$|/lastlog$|/[wb]tmp$", re.I)
@@ -488,6 +505,8 @@ class Run:
         self.errors = 0
 
     def record(self, app: str, source: str, text: str, final: str | None, t: float | None) -> None:
+        if known_noise(app, text):
+            return
         self.errors += 1
         app = app[:60] or "unknown"
         apps = {k.split("|", 1)[0] for k in self.counts}

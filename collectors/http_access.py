@@ -1,8 +1,8 @@
 """http_access: request statistics per app and API from proxy / web server access logs.
 
 Reads access logs incrementally and counts requests per app / method / route / status class,
-with latency when the log has it. Without Beyla (eBPF, off by default) this is where API
-statistics come from, so it finds the usual proxies by itself:
+with latency when the log has it. This is where a server's API statistics come from (with the
+load balancer's logs, read by gourd), so it finds the usual proxies by itself:
 
   files      /var/log/nginx/*access*.log, /var/log/apache2/*access*.log, /var/log/httpd/*access*,
              /var/log/traefik/*access*.log, /var/log/caddy/*.log, /var/log/haproxy.log
@@ -17,7 +17,7 @@ text format and JSON (Istio), and nginx JSON log formats with the usual field na
 are not requests (startup messages, errors) are skipped.
 
 Kept: the method, the *normalized path*, the status code, and the client IP (only
-the top 20 clients per app over 24h). Query strings, request/response bodies, user
+the top 20 clients per app over 24h, each with its 5 most requested APIs). Query strings, request/response bodies, user
 agents and referrers are never stored or sent. Path segments that look like values
 (numbers, UUIDs, hashes, emails, long tokens) become ":id", so /users/123?token=x ->
 /users/:id. Behind a load balancer the client IP is the balancer's, unless the proxy
@@ -256,9 +256,13 @@ def client_of(line: str) -> str:
 
 TOP_CLIENTS = 20
 MAX_IPS_PER_HOUR = 2000  # per app; beyond that new IPs are not tracked for that hour
+CLIENT_ROUTES = 5  # APIs reported per top client
+ROUTES_PER_IP_HOUR = 8  # APIs remembered per client and hour (the busiest are kept)
+ROUTES_AFTER = 5  # a client's APIs are remembered once it made this many requests in the hour (not every scanner's)
 
 
-def record_client(st: dict, app: str, ip: str, now: float) -> None:
+def record_client(st: dict, app: str, ip: str, now: float, api: str = "") -> None:
+    """Count a request of `ip`; `api` ("GET /users/:id") is remembered for busy clients."""
     hours = st.setdefault("clients", {}).setdefault(app, {})
     h = str(int(now // 3600 * 3600))
     ips = hours.setdefault(h, {})
@@ -267,7 +271,20 @@ def record_client(st: dict, app: str, ip: str, now: float) -> None:
         c[0] += 1
         c[1] = max(c[1], now)
     elif len(ips) < MAX_IPS_PER_HOUR:
-        ips[ip] = [1, now]
+        ips[ip] = c = [1, now]
+    else:
+        return
+    if api and c[0] >= ROUTES_AFTER:
+        if len(c) < 3:
+            c.append({})
+        apis = c[2]
+        if api in apis or len(apis) < ROUTES_PER_IP_HOUR:
+            apis[api] = apis.get(api, 0) + 1
+        else:  # full: a new API replaces the least requested one only when that one is rare
+            low = min(apis, key=apis.get)
+            if apis[low] <= 1:
+                del apis[low]
+                apis[api] = 1
 
 
 def emit_clients(st: dict, metrics, now: float) -> None:
@@ -276,16 +293,25 @@ def emit_clients(st: dict, metrics, now: float) -> None:
         for h in [h for h in hours if int(h) + 3600 <= cutoff]:
             del hours[h]
         total = {}
+        apis = {}
         for ips in hours.values():
-            for ip, (n, last) in ips.items():
+            for ip, c in ips.items():
                 t = total.setdefault(ip, [0, 0])
-                t[0] += n
-                t[1] = max(t[1], last)
+                t[0] += c[0]
+                t[1] = max(t[1], c[1])
+                if len(c) > 2:
+                    a = apis.setdefault(ip, {})
+                    for k, n in c[2].items():
+                        a[k] = a.get(k, 0) + n
         metrics.add("axioryn_http_clients", len(total), "Distinct client IPs in the last 24h per app.", app=app)
         top = sorted(total.items(), key=lambda kv: (-kv[1][0], kv[0]))[:TOP_CLIENTS]
         for ip, (n, last) in top:
             metrics.add("axioryn_http_client_requests", n, "Requests in the last 24h from the top client IPs per app.", app=app, client_ip=ip)
             metrics.add("axioryn_http_client_last_seen_timestamp_seconds", int(last), "Last request from this client IP.", app=app, client_ip=ip)
+            for api, k in sorted(apis.get(ip, {}).items(), key=lambda kv: (-kv[1], kv[0]))[:CLIENT_ROUTES]:
+                method, _, route = api.partition(" ")
+                metrics.add("axioryn_http_client_route_requests", k, "Requests in the last 24h of a top client IP to one API (its busiest few; counted once it is a busy client in that hour).",
+                            app=app, client_ip=ip, method=method, route=route)
 
 
 # ---------------------------------------------------------------- sources
@@ -451,13 +477,13 @@ def process(app: str, lines, st: dict, now: float = 0.0) -> int:
             continue
         n += 1
         method, route, sclass, size, rt, ip = p
-        if ip:
-            record_client(st, app, ip, now)
         if route not in routes:
             if len(routes) >= MAX_ROUTES_PER_APP:
                 route = "(other)"
             else:
                 routes.append(route)
+        if ip:
+            record_client(st, app, ip, now, "%s %s" % (method, route))
         key = "\t".join((app, method, route))
         s = series.setdefault(key, {"req": {}, "bytes": 0, "dur_sum": 0.0, "dur_count": 0, "buckets": [0] * len(BUCKETS)})
         s["req"][sclass] = s["req"].get(sclass, 0) + 1

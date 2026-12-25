@@ -1,0 +1,224 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "collectors"))
+
+import connections as cn  # noqa: E402
+import host_security as hs  # noqa: E402
+from common import Metrics  # noqa: E402
+
+L, E = cn.TCP_LISTEN, cn.TCP_ESTABLISHED
+HOST, WEB, DB = "net:[1]", "net:[2]", "net:[3]"
+
+
+def proc(pid, comm, netns, container="", socks=()):
+    return {"pid": pid, "comm": comm, "netns": netns, "container": container,
+            "fds": {str(i): "socket:[%s]" % s for i, s in enumerate(socks)}}
+
+
+PROCS = [
+    proc(1, "systemd", HOST),
+    proc(300, "nginx", HOST, socks=("10", "11", "12", "13")),
+    proc(310, "docker-proxy", HOST, socks=("98", "99")),
+    proc(400, "node", WEB, "aaaaaaaaaaaa", socks=("20", "21", "22", "23", "24")),
+    proc(500, "postgres", DB, "bbbbbbbbbbbb", socks=("30", "31")),
+    proc(501, "postgres", DB, "bbbbbbbbbbbb"),
+]
+TABLES = {
+    HOST: [
+        ("0.0.0.0", 443, "0.0.0.0", 0, L, "10"),
+        ("10.0.1.5", 443, "10.0.0.20", 51000, E, "11"),        # from the ALB node: inbound, private peer kept
+        ("10.0.1.5", 443, "203.0.113.9", 52000, E, "12"),      # from the internet
+        ("127.0.0.1", 40000, "127.0.0.1", 3000, E, "13"),      # nginx -> the app's published port on loopback
+        ("127.0.0.1", 3000, "0.0.0.0", 0, L, "99"),            # docker-proxy publishes the app's port
+        ("172.17.0.1", 40001, "172.17.0.2", 3000, E, "98"),    # ... and forwards to the container
+    ],
+    WEB: [
+        ("0.0.0.0", 3000, "0.0.0.0", 0, L, "20"),
+        ("172.17.0.2", 3000, "172.17.0.1", 40001, E, "21"),    # from the host (nginx): counted by the client side
+        ("172.17.0.2", 41000, "172.17.0.3", 5432, E, "22"),    # -> postgres container on this host
+        ("172.17.0.2", 41001, "10.0.2.9", 9944, E, "23"),      # -> a node on another server
+        ("172.17.0.2", 41002, "198.51.100.4", 443, E, "24"),   # -> an API on the internet
+    ],
+    DB: [
+        ("0.0.0.0", 5432, "0.0.0.0", 0, L, "30"),
+        ("172.17.0.3", 5432, "172.17.0.2", 41000, E, "31"),    # from node: counted by node
+    ],
+}
+
+
+def test_namespaces_one_reader_each_and_their_container():
+    nss = cn.namespaces(PROCS)
+    assert nss[HOST] == {"pid": 1, "container": ""}
+    assert nss[WEB] == {"pid": 400, "container": "aaaaaaaaaaaa"}
+    assert nss[DB]["pid"] == 500
+    # a container on the host network (same namespace as pid 1) does not make the host a container
+    assert cn.namespaces([proc(1, "systemd", HOST), proc(9, "app", HOST, "cccccccccccc")])[HOST]["container"] == ""
+
+
+def test_who_talks_to_whom():
+    out, inbound = cn.build(PROCS, cn.namespaces(PROCS), TABLES)
+    assert out == {
+        ("nginx", "", "local", 3000, "docker-proxy", ""): 1,
+        ("docker-proxy", "", "local", 3000, "node", "aaaaaaaaaaaa"): 1,
+        ("node", "aaaaaaaaaaaa", "local", 5432, "postgres", "bbbbbbbbbbbb"): 1,
+        ("node", "aaaaaaaaaaaa", "10.0.2.9", 9944, "", ""): 1,
+        ("node", "aaaaaaaaaaaa", "198.51.100.4", 443, "", ""): 1,
+    }
+    assert inbound == {("nginx", "", 443, "10.0.0.20"): 1, ("nginx", "", 443, "internet"): 1}
+
+
+def test_limits_merge_public_peers_and_cap_series(monkeypatch):
+    monkeypatch.setattr(cn, "MAX_PUBLIC_OUT", 1)
+    out = {("a", "", "198.51.100.4", 443, "", ""): 5, ("a", "", "198.51.100.5", 443, "", ""): 2,
+           ("a", "", "198.51.100.6", 443, "", ""): 1, ("a", "", "10.0.2.9", 9944, "", ""): 3}
+    merged, _, cut = cn.limit(out, {})
+    assert merged == {("a", "", "198.51.100.4", 443, "", ""): 5, ("a", "", "internet", 443, "", ""): 3,
+                      ("a", "", "10.0.2.9", 9944, "", ""): 3}
+    assert not cut
+    monkeypatch.setattr(cn, "MAX_OUT", 1)
+    merged, _, cut = cn.limit(out, {})
+    assert list(merged) == [("a", "", "198.51.100.4", 443, "", "")] and cut
+
+
+def test_read_tables_stops_at_the_limits(tmp_path, monkeypatch):
+    for pid in (1, 400):
+        d = tmp_path / str(pid) / "net"
+        d.mkdir(parents=True)
+        (d / "tcp").write_text("header\n" + "row\n" * 3)
+    parse = lambda text: [tuple(range(6))] * (len(text.splitlines()) - 1)  # noqa: E731
+    nss = {HOST: {"pid": 1, "container": ""}, WEB: {"pid": 400, "container": "a"}}
+    tables, truncated = cn.read_tables(nss, parse, str(tmp_path))
+    assert [len(r) for r in tables.values()] == [3, 3] and not truncated
+    monkeypatch.setattr(cn, "MAX_ROWS", 4)
+    tables, truncated = cn.read_tables(nss, parse, str(tmp_path))
+    assert [len(r) for r in tables.values()] == [3, 1] and truncated
+    clock = iter([0, 0, 5])
+    tables, truncated = cn.read_tables(nss, parse, str(tmp_path), now=lambda: next(clock))
+    assert len(tables) == 1 and truncated
+
+
+def test_metrics(tmp_path):
+    for pid, rows in ((1, TABLES[HOST]), (400, TABLES[WEB]), (500, TABLES[DB])):
+        d = tmp_path / str(pid) / "net"
+        d.mkdir(parents=True)
+        (d / "tcp").write_text("x")
+        (d / "tcp6").write_text("")
+    by_pid = {"1": TABLES[HOST], "400": TABLES[WEB], "500": TABLES[DB]}
+
+    def parse(text, _seen=[]):  # noqa: B006 - the fake hands out each table once, in reading order
+        if not text:
+            return []
+        _seen.append(1)
+        return by_pid[["1", "400", "500"][len(_seen) - 1]]
+
+    m = Metrics()
+    cn.collect(m, PROCS, parse, str(tmp_path))
+    text = m.render()
+    assert ('axioryn_conn_out{container="aaaaaaaaaaaa",peer_container="bbbbbbbbbbbb",peer_ip="local",peer_port="5432",'
+            'peer_process="postgres",process="node"} 1') in text
+    assert 'axioryn_conn_in{container="",peer="internet",port="443",process="nginx"} 1' in text
+    assert "axioryn_conn_tables 3" in text and "axioryn_conn_truncated 0" in text
+
+
+def test_processes_carry_their_network_namespace(tmp_path):
+    p = tmp_path / "42"
+    (p / "fd").mkdir(parents=True)
+    (p / "ns").mkdir()
+    (p / "comm").write_text("node\n")
+    (p / "cmdline").write_bytes(b"node\0server.js\0")
+    (p / "stat").write_text("42 (node) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1234")
+    try:
+        os.symlink("net:[4026531840]", p / "ns" / "net")
+    except (OSError, NotImplementedError):
+        return  # no symlinks here (Windows without the right)
+    assert hs.processes(str(tmp_path))[0]["netns"] == "net:[4026531840]"
+
+
+def test_closed_connections_and_program_names():
+    procs = PROCS + [{"pid": 600, "comm": "MainThread", "exe": "/usr/lib/jvm/bin/java", "argv": ["java", "-Xmx1g", "-jar", "/opt/app/backend.jar"],
+                      "netns": HOST, "container": "", "fds": {"0": "socket:[60]", "1": "socket:[61]"}}]
+    tables = {ns: list(rows) for ns, rows in TABLES.items()}
+    T = "06"  # TIME_WAIT: no socket owner any more (inode 0)
+    tables[HOST] += [
+        ("0.0.0.0", 8080, "0.0.0.0", 0, L, "60"),
+        ("10.0.1.5", 52000, "10.0.3.3", 8200, E, "61"),       # java -> vault, open
+        ("10.0.1.5", 52001, "10.0.3.3", 8200, T, "0"),        # ... and one closed: given to java
+        ("10.0.1.5", 52002, "10.0.3.4", 5432, T, "0"),        # closed, nobody talks to that peer now: process unknown
+        ("127.0.0.1", 8080, "127.0.0.1", 45000, T, "0"),      # nginx -> java over loopback, closed by java
+        ("10.0.1.5", 443, "203.0.113.9", 52010, T, "0"),      # an internet client, closed
+    ]
+    tables[WEB] += [("172.17.0.2", 41009, "10.0.2.9", 9944, T, "0")]  # node -> rpc, closed: node's container
+    out, inbound = cn.build(procs, cn.namespaces(procs), tables)
+    assert out[("java backend.jar", "", "10.0.3.3", 8200, "", "")] == 2
+    assert out[("", "", "10.0.3.4", 5432, "", "")] == 1
+    assert out[("", "", "local", 8080, "java backend.jar", "")] == 1
+    assert out[("node", "aaaaaaaaaaaa", "10.0.2.9", 9944, "", "")] == 2
+    assert inbound[("nginx", "", 443, "internet")] == 2
+
+
+def test_pm2_processes_named_apart():
+    node = "/home/ubuntu/.nvm/versions/node/v20.11.0/bin/node"
+    a = {"comm": "node /home/ubun", "exe": node, "argv": ["node /home/ubuntu/kms/kms-api/src/index.js"], "app": "kms-api"}
+    b = {"comm": "node /home/ubun", "exe": node, "argv": ["node /home/ubuntu/taas-web3/packages/api/dist/server.js"], "app": ""}
+    c = {"comm": "node /home/ubun", "exe": None, "argv": ["node /home/ubuntu/kms/kms-api/src/index.js"]}
+    assert cn.name(a) == "node kms-api"
+    assert cn.name(b) == "node taas-web3/api"
+    # no readable exe link: the program from the command line
+    assert cn.name(c) == "node kms-api"
+
+
+def test_closed_connections_named_by_their_exact_addresses():
+    tables = {ns: list(rows) for ns, rows in TABLES.items()}
+    T = "06"
+    tables[HOST] += [
+        ("0.0.0.0", 8080, "0.0.0.0", 0, L, "60"),
+        ("10.0.1.5", 52002, "10.0.3.4", 5432, T, "0"),        # closed; apt had it open a moment ago
+        ("10.0.1.5", 52003, "10.0.3.4", 5432, T, "0"),        # closed, never seen open: unknown
+        ("127.0.0.1", 8080, "127.0.0.1", 45000, T, "0"),      # a local caller's closed connection
+    ]
+    seen = {cn.seen_key(HOST, "10.0.1.5", 52002, "10.0.3.4", 5432): ("apt", ""),
+            cn.seen_key(HOST, "::ffff:127.0.0.1", 45000, "127.0.0.1", 8080): ("curl", "")}
+    out, _ = cn.build(PROCS, cn.namespaces(PROCS), tables, seen)
+    assert out[("apt", "", "10.0.3.4", 5432, "", "")] == 1
+    assert out[("", "", "10.0.3.4", 5432, "", "")] == 1
+    assert out[("curl", "", "local", 8080, "", "")] == 1
+
+
+def test_collect_remembers_open_connections_for_the_next_run(tmp_path):
+    (tmp_path / "1" / "net").mkdir(parents=True)
+    (tmp_path / "1" / "net" / "tcp").write_text("x")
+    procs = [proc(1, "systemd", HOST), {"pid": 7, "comm": "apt", "exe": "/usr/bin/apt", "argv": ["apt", "update"],
+                                         "netns": HOST, "container": "", "fds": {"3": "socket:[70]"}}]
+    runs = iter([[("10.0.1.5", 41000, "198.51.100.7", 80, E, "70")],      # apt downloading
+                 [("10.0.1.5", 41000, "198.51.100.7", 80, "06", "0")]])   # a minute later: closed, apt gone
+    state = {}
+    cn.collect(Metrics(), procs, lambda text: next(runs) if text else [], str(tmp_path), state=state, watch_file=None, now=1000)
+    assert list(state["conn_seen"].values()) == [["apt", "", 1000]]
+    m = Metrics()
+    cn.collect(m, procs[:1], lambda text: next(runs) if text else [], str(tmp_path), state=state, watch_file=None, now=1060)
+    assert 'peer_ip="198.51.100.7",peer_port="80",peer_process="",process="apt"} 1' in m.render()
+    # remembered SEEN_KEEP seconds, then dropped
+    assert cn.remembered(state, None, 1060 + cn.SEEN_KEEP + 1) == {}
+
+
+def test_connwatch_file_is_read(tmp_path):
+    f = tmp_path / "connwatch.json"
+    k = cn.seen_key(HOST, "10.0.1.5", 41000, "198.51.100.7", 80)
+    f.write_text('{"t": 100, "conns": {"%s": ["curl", "", 100]}}' % k)
+    assert cn.remembered({}, str(f), 150) == {k: ("curl", "")}
+    assert cn.remembered({}, str(tmp_path / "missing.json"), 150) == {}
+    f.write_text("not json")
+    assert cn.remembered({}, str(f), 150) == {}
+
+
+def test_host_security_reads_the_configured_connwatch_file(monkeypatch):
+    """The file comes from the install's config (the old layout has another directory), not a fixed path."""
+    import host_security
+    monkeypatch.setattr(host_security, "processes", lambda proc="/proc": [])
+    seen = []
+    monkeypatch.setattr(host_security.connections, "collect", lambda *a, **k: seen.append(k["watch_file"]))
+    for cfg, want in (({"connwatch_file": "/elsewhere/state/connwatch.json"}, "/elsewhere/state/connwatch.json"), ({}, host_security.connections.WATCH_FILE)):
+        seen.clear()
+        host_security.collect(cfg, __import__("common").Metrics(), {})
+        assert seen == [want], (cfg, seen)

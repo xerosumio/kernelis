@@ -44,14 +44,14 @@ def test_a_collector_turned_off_stops_sending(tmp_path):
     (textfile / "axioryn_ssh_login.prom").write_text("axioryn_ssh_known_sources 3\n")
     (textfile / "axioryn_docker_containers.prom").write_text("axioryn_docker_up 1\n")
     (textfile / "other.prom").write_text("mine 1\n")
-    cfg = {"agent_version": "t", "asset": {}, "textfile_dir": str(textfile), "state_dir": str(state), "legacy_layout": True,
+    cfg = {"agent_version": "t", "asset": {}, "textfile_dir": str(textfile), "state_dir": str(state),
            "ssh": {"enabled": False}, "docker": {"enabled": False}}
     c = tmp_path / "farsight.json"
     c.write_text(json.dumps(cfg))
     assert run.main(["-c", str(c)]) == 0
     assert sorted(os.listdir(textfile)) == ["axioryn_agent.prom", "other.prom"]
     agent = (textfile / "axioryn_agent.prom").read_text()
-    assert 'axioryn_agent_info{version="t"} 1' in agent and "axioryn_agent_legacy_layout 1" in agent
+    assert 'axioryn_agent_info{version="t"} 1' in agent
 
 
 def test_preview_honours_the_switches(tmp_path, capsys):

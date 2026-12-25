@@ -34,12 +34,16 @@ def container(cid, name, status, labels=None, **kw):
 
 CONTAINERS = [
     container("a", "web-abc123", "running", {"coolify.managed": "true", "coolify.projectName": "Shop", "coolify.serviceName": "web",
-                                             "coolify.environmentName": "production", "traefik.http.middlewares.auth.basicauth.users": "admin:$apr1$secret"},
+                                             "coolify.environmentName": "production", "traefik.http.middlewares.auth.basicauth.users": "admin:$apr1$secret",
+                                             "traefik.http.routers.http-0-web.rule": "Host(`shop.example.com`) && PathPrefix(`/`)"},
               health="healthy", mem_limit=512 * 2**20, cpus=1.5e9, restarts=1),
     container("b", "db-1", "running", {"com.docker.compose.project": "billing", "com.docker.compose.service": "db"}, health="unhealthy"),
     container("c", "worker", "exited", {}, exit=137, oom=True, finished=NOW - 600, policy="no"),
     container("d", "old-thing", "exited", {}, exit=0, finished=NOW - 30 * 86400),  # stopped a month ago: not reported
 ]
+CONTAINERS[1]["NetworkSettings"] = {"Ports": {"5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": "15432"}, {"HostIp": "::", "HostPort": "15432"}],
+                                              "8080/tcp": None}}  # exposed, not published
+CONTAINERS[2]["NetworkSettings"] = {"Ports": {"80/tcp": [{"HostPort": "8000"}]}}  # stopped: not reported
 STATS = {
     "a" * 8: {"cpu_stats": {"cpu_usage": {"total_usage": 12_500_000_000}},
               "memory_stats": {"usage": 300 * 2**20, "stats": {"inactive_file": 100 * 2**20}},
@@ -89,6 +93,7 @@ def test_containers():
     assert 'axioryn_container_memory_limit_bytes{container="web-abc123"} %d' % (512 * 2**20) in text
     assert 'axioryn_container_network_receive_bytes_total{container="web-abc123"} 1005' in text
     assert "axioryn_container_exit_code{container=\"web-abc123\"}" not in text  # running: no exit code
+    assert samples(m, "axioryn_container_port") == ['axioryn_container_port{container="db-1",host_port="15432",port="5432",proto="tcp"} 1']
 
 
 def test_no_docker_and_daemon_down(tmp_path):
@@ -108,3 +113,24 @@ def test_parse_time():
     assert dc.parse_time("2025-11-24T16:00:00Z") == NOW
     assert dc.parse_time("2025-11-25T00:00:00.5+08:00") == NOW + 0.5
     assert dc.parse_time("") == 0
+
+
+def test_domains_only_host_names():
+    assert dc.domains({
+        "traefik.http.routers.a.rule": "Host(`Status.Example.com`) && PathPrefix(`/`)",
+        "traefik.http.routers.b.rule": "Host(`a.example.com`, `b.example.com`) || Host(`a.example.com`)",
+        "traefik.tcp.routers.db.rule": "HostSNI(`*`)",
+        "traefik.http.middlewares.auth.basicauth.users": "admin:$apr1$Host(`x.example.com`)",
+        "caddy_0": "https://c.example.com:8443/app, http://d.example.com",
+        "caddy_1.reverse_proxy": "{{upstreams 3000}}",
+        "caddy": ":80",
+    }) == [("status.example.com", "traefik"), ("a.example.com", "traefik"), ("b.example.com", "traefik"),
+           ("c.example.com", "caddy"), ("d.example.com", "caddy")]
+    assert dc.domains({"traefik.enable": "false", "traefik.http.routers.a.rule": "Host(`a.example.com`)"}) == []
+    assert dc.domains(None) == []
+
+
+def test_container_domain_metric():
+    m = Metrics()
+    dc.collect({}, m, {}, api=fake_api, now=NOW)
+    assert samples(m, "axioryn_container_domain") == ['axioryn_container_domain{container="web-abc123",domain="shop.example.com",proxy="traefik"} 1']

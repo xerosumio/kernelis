@@ -12,15 +12,26 @@ Every minute, from /proc and a few files; nothing is installed, changed or kille
                deleted_exec       program file deleted, and it was in one of those
                memfd_exec         program runs from memory only (memfd), except runc
                fake_kernel_thread named like a kernel thread, but has a program file
-               pool_port          connected to a common mining-pool port on the internet (yellow only)
+               pool_port          connected to a common mining-pool port on the internet (yellow only;
+                                  the label "remote" is the address). Not for the chain node: the
+                                  process listening on the chain RPC port (farsight.json chain.urls)
+                                  talks to peers on any port.
              and, separately, services still running a binary that an update replaced.
+  app shell  inside a container, an app runtime (node, python, java, php, ruby, nginx ...) running a
+             shell or a download / network tool (sh, bash, curl, wget, nc ...) as its child: what a
+             web app does when an attacker gets it to run commands. Seen at each run (every minute),
+             so a command that ends within the minute can be missed; each one seen is counted once,
+             the last ones are listed with their command line (secrets masked).
   firewall   the host's own firewall (iptables / nftables, also ufw, firewalld, Docker): for each port
              listening on all / public addresses, whether a new connection from the internet is let
              in (open), only from some sources (limited) or not (blocked); see firewall.py.
   files      SHA-256 of authorized_keys, sudoers, cron, systemd units, ld.so.preload, passwd;
              the first run learns, later changes are counted per file. Contents never leave.
+  connections  who is connected to whom (service map), from the same process scan; see connections.py.
+  dns        which DNS servers the host and Docker ask (resolv.conf, systemd-resolved, daemon.json):
+             whether it is AWS's VPC resolver, whose answers cannot be forged from outside AWS.
 
-Config (farsight.json -> "security"): {"enabled": true, "firewall": true}
+Config (farsight.json -> "security"): {"enabled": true, "firewall": true, "connections": true}
 """
 
 from __future__ import annotations
@@ -28,13 +39,17 @@ from __future__ import annotations
 import glob
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import subprocess
 import time
 import traceback
 
+import connections
+from processes import app_of, is_interpreter
 import firewall
+from masking import mask
 
 MAX_FILES = 500
 MAX_RECENT = 20
@@ -50,6 +65,13 @@ SHELLS = re.compile(r"^(?:sh|bash|dash|zsh|ksh|ash|busybox|python[\d.]*|perl[\d.
 KTHREAD = re.compile(r"^(?:kworker/|kthreadd$|ksoftirqd/|kswapd\d|migration/|rcu_|watchdog/|watchdogd$|kblockd$|"
                      r"khugepaged$|kcompactd\d|kauditd$|kdevtmpfs$|jbd2/|irq/)")
 POOL_PORTS = {3333, 4444, 5555, 7777, 14433, 14444, 45560, 45700}
+MAX_POOL_SERIES = 20  # pool_port series (one per program and remote) in one run# app shell: the child, and the parents that are an app (a shell, init or the container runtime
+# starting one is how containers normally work: entrypoint scripts, docker exec, health checks)
+SPAWNED = re.compile(r"^(?:sh|bash|dash|ash|zsh|ksh|busybox|nc|ncat|netcat|socat|curl|wget|telnet)$")
+APP_RUNTIMES = re.compile(r"^(?:node|nodejs|python[\d.]*|java|php|php-fpm[\d.]*|php-cgi|ruby|perl|gunicorn|uwsgi|uvicorn|"
+                          r"puma|unicorn|nginx|httpd|apache2|dotnet|beam\.smp|deno|bun|tomcat|catalina)$")
+CONTAINER_ID = re.compile(r"(?:docker[-/]|cri-containerd-|crio-|libpod-)([0-9a-f]{64})")
+MAX_SEEN = 500
 
 TCP_LISTEN, TCP_ESTABLISHED, UDP_UNCONN = "0A", "01", "07"
 
@@ -154,8 +176,38 @@ def processes(proc: str = "/proc") -> list:
                     pass
         except OSError:
             pass
-        out.append({"pid": int(d), "comm": comm, "exe": exe, "argv": argv, "fds": fds})
+        ppid, start = _stat(_read(os.path.join(base, "stat")) or "")
+        cgroup = _read(os.path.join(base, "cgroup")) or ""
+        m = CONTAINER_ID.search(cgroup)
+        try:
+            netns = os.readlink(os.path.join(base, "ns", "net"))
+        except OSError:
+            netns = ""
+        # the app's name from its process manager (pm2, supervisor, systemd): interpreters only
+        app = app_of(_read(os.path.join(base, "environ"), binary=True) or b"", cgroup) if is_interpreter(exe) else ""
+        out.append({"pid": int(d), "comm": comm, "exe": exe, "argv": argv, "fds": fds, "app": app,
+                    "ppid": ppid, "start": start, "container": m.group(1)[:12] if m else "", "netns": netns})
     return out
+
+
+def _stat(text: str):
+    """(parent pid, start time in clock ticks) from /proc/<pid>/stat; the name in () may hold spaces."""
+    rest = text.rsplit(")", 1)[-1].split()
+    try:
+        return int(rest[1]), int(rest[19])
+    except (IndexError, ValueError):
+        return 0, 0
+
+
+def app_shell(p: dict, parent) -> bool:
+    """A shell or network tool an app process started inside a container."""
+    if not p.get("container") or not parent or parent.get("container") != p["container"]:
+        return False
+    names = {p["comm"], os.path.basename((p["exe"] or "").replace(" (deleted)", ""))}
+    if not any(n and SPAWNED.match(n) for n in names):
+        return False
+    pnames = {parent["comm"], os.path.basename((parent["exe"] or "").replace(" (deleted)", ""))}
+    return any(n and APP_RUNTIMES.match(n) for n in pnames)
 
 
 def _sock(target: str):
@@ -163,8 +215,42 @@ def _sock(target: str):
     return m.group(1) if m else None
 
 
-def suspicious(p: dict, remote_by_inode: dict) -> list:
-    """Reasons this process looks compromised (empty = fine)."""
+def pool_remote(p: dict, remote_by_inode: dict) -> str:
+    """'ip:port' of a connection from this process to a mining-pool port on the internet ('' = none).
+    The lowest one when there are several, so the label does not flap between runs."""
+    found = []
+    for target in p["fds"].values():
+        r = remote_by_inode.get(_sock(target))
+        if r and r[1] in POOL_PORTS and ipaddress.ip_address(r[0]).is_global:
+            found.append("[%s]:%d" % r if ":" in r[0] else "%s:%d" % r)
+    return min(found) if found else ""
+
+
+def chain_node_inodes(listening: list, rpc_ports) -> set:
+    """Inodes of the TCP sockets listening on the chain node's RPC port."""
+    return {inode for proto, port, _bind, inode in listening if proto == "tcp" and port in rpc_ports}
+
+
+def is_chain_node(p: dict, node_inodes: set) -> bool:
+    """The process owns the listening socket of the chain RPC port farsight is configured to read."""
+    return bool(node_inodes) and any(_sock(t) in node_inodes for t in p["fds"].values())
+
+
+def rpc_ports(cfg: dict) -> set:
+    """Ports of the chain RPC URLs (farsight.json -> chain.urls), as chain_rpc reads them."""
+    ports = set()
+    for url in cfg.get("chain_urls") or ():
+        m = re.match(r"^\w+://[^/:]+:(\d+)", str(url))
+        if m:
+            ports.add(int(m.group(1)))
+    return ports
+
+
+def suspicious(p: dict, remote_by_inode: dict, node: bool = False) -> list:
+    """Reasons this process looks compromised (empty = fine).
+
+    node: the process is the chain node; its peer-to-peer connections go to arbitrary ports, so a
+    connection to a pool port is not a sign for it (every other reason still counts)."""
     reasons = []
     comm, exe, argv = p["comm"], p["exe"], p["argv"]
     path = (exe or "").replace(" (deleted)", "")
@@ -185,12 +271,34 @@ def suspicious(p: dict, remote_by_inode: dict) -> list:
             if r and not ipaddress.ip_address(r[0]).is_loopback:
                 reasons.append("reverse_shell")
                 break
-    for target in p["fds"].values():
-        r = remote_by_inode.get(_sock(target))
-        if r and r[1] in POOL_PORTS and ipaddress.ip_address(r[0]).is_global:
-            reasons.append("pool_port")
-            break
+    if not node and pool_remote(p, remote_by_inode):
+        reasons.append("pool_port")
     return reasons
+
+
+def track_app_shells(state: dict, procs: list, now: float) -> None:
+    """Count each app shell once (pid + start time); the first run only learns what is already there
+    (also on servers where the other checks learned long ago)."""
+    learning = "app_shell" not in state
+    st = state.setdefault("app_shell", {"n": 0, "recent": [], "seen": []})
+    by_pid = {p["pid"]: p for p in procs}
+    seen = set(st["seen"])
+    for p in procs:
+        if not app_shell(p, by_pid.get(p.get("ppid"))):
+            continue
+        key = "%d:%d" % (p["pid"], p.get("start", 0))
+        if key in seen:
+            continue
+        seen.add(key)
+        st["seen"] = (st["seen"] + [key])[-MAX_SEEN:]
+        if learning:
+            continue
+        st["n"] += 1
+        parent = by_pid[p["ppid"]]
+        st["recent"] = (st["recent"] + [{
+            "t": now, "container": p["container"], "process": p["comm"], "parent": parent["comm"],
+            "cmd": mask(" ".join(p["argv"]))[:200],
+        }])[-MAX_RECENT:]
 
 
 def outdated(p: dict) -> bool:
@@ -233,16 +341,48 @@ def file_hash(path: str):
     return None if data is None else hashlib.sha256(data).hexdigest()
 
 
-def track_files(state: dict, hashes: dict, now: float, learning: bool) -> None:
-    """hashes: path -> sha256 | None (absent). Counts additions, changes and removals."""
+OWN_UNIT = re.compile(r"^/etc/systemd/system/(?:kernelis-[^/]+\.(?:service|timer)|kernelis\.slice|node_exporter\.service)$")
+OWN_SETTLE = 600  # an install writes its units first and their list last: wait this long for the list
+OWN_REMOVED = 7200  # an agent unit gone within this long after an install wrote the list: the install removed it
+
+
+def own_files(path: str):
+    """The systemd files the last install wrote (install.sh: sha256sum output), and when: ({path: sha256}, mtime)."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and len(parts[0]) == 64:
+                    out["/etc/systemd/system/" + parts[1].lstrip("*")] = parts[0]
+        return out, os.path.getmtime(path)
+    except OSError:
+        return {}, 0.0
+
+
+def track_files(state: dict, hashes: dict, now: float, learning: bool, own: dict | None = None,
+                own_at: float = 0.0, mtimes: dict | None = None) -> None:
+    """hashes: path -> sha256 | None (absent). Counts additions, changes and removals. A change of one of
+    the agent's own units to what the last install wrote (`own`, written at `own_at`) is the agent updating
+    itself: kept apart in "own_changes", not reported as a change."""
     known = state.setdefault("hashes", {})
     changes = state.setdefault("changes", {})
+    own_changes = state.setdefault("own_changes", {})
+    own, mtimes = own or {}, mtimes or {}
     for path in sorted(set(known) | set(hashes)):
         old, new = known.get(path), hashes.get(path)
         if old == new:
             continue
+        mine = False
+        if not learning and OWN_UNIT.match(path):
+            if new is not None and own.get(path) == new:
+                mine = True
+            elif new is None and path not in own and 0 <= now - own_at < OWN_REMOVED:
+                mine = True
+            elif new is not None and mtimes.get(path, 0) > own_at and now - mtimes.get(path, 0) < OWN_SETTLE:
+                continue  # an install is writing it now; its list comes at the end: decide next run
         if not learning:
-            c = changes.setdefault(path, {"n": 0, "t": now})
+            c = (own_changes if mine else changes).setdefault(path, {"n": 0, "t": now})
             c["n"] += 1
             c["t"] = now
         if new is None:
@@ -276,6 +416,62 @@ def public_addresses() -> dict:
         if a.is_global:
             out["ipv4" if a.version == 4 else "ipv6"] += 1
     return out
+
+
+# ------------------------------------------------------------------ DNS
+AWS_DNS = {"169.254.169.253", "fd00:ec2::253"}
+AWS_SEARCH = re.compile(r"(^|\s)(\S+\.compute\.internal|ec2\.internal)(\s|$)")
+
+
+def _resolv(text: str):
+    servers, search = [], ""
+    for line in text.splitlines():
+        parts = line.split("#", 1)[0].split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            servers.append(parts[1])
+        elif parts and parts[0] in ("search", "domain"):
+            search += " " + " ".join(parts[1:])
+    return servers, search
+
+
+def dns_resolvers(root: str = "/") -> list:
+    """[(server, kind)]: the DNS servers this host's programs ask, and Docker containers too.
+
+    kind: aws_vpc  the resolver AWS runs in the VPC (169.254.169.253, or the VPC's .2 address that
+                   AWS's DHCP gives, seen by its *.compute.internal search domain): answers cannot
+                   be forged from outside AWS;
+          local    a resolver on this host whose upstream is not known (dnsmasq, unbound ...);
+          private / public  another server.
+    systemd-resolved's stub (127.0.0.53) is followed to the servers it forwards to.
+    """
+    text = _read(os.path.join(root, "etc/resolv.conf")) or ""
+    servers, search = _resolv(text)
+    if servers and all(s.startswith("127.0.0.5") for s in servers):
+        up, up_search = _resolv(_read(os.path.join(root, "run/systemd/resolve/resolv.conf")) or "")
+        if up:
+            servers, search = up, up_search or search
+    # Docker: a "dns" list in daemon.json replaces the host's servers in every container
+    try:
+        dns = json.loads(_read(os.path.join(root, "etc/docker/daemon.json")) or "{}").get("dns") or []
+    except (ValueError, AttributeError):
+        dns = []
+    out = []
+    for s in list(servers) + [str(d) for d in dns if isinstance(d, str)]:
+        try:
+            a = ipaddress.ip_address(s.split("%", 1)[0])
+        except ValueError:
+            continue
+        if str(a) in AWS_DNS or (a.version == 4 and a.is_private and s.endswith(".2") and AWS_SEARCH.search(search)):
+            kind = "aws_vpc"
+        elif a.is_loopback:
+            kind = "local"
+        elif a.is_private:
+            kind = "private"
+        else:
+            kind = "public"
+        if (str(a), kind) not in out:
+            out.append((str(a), kind))
+    return out[:10]
 
 
 # ------------------------------------------------------------------ collect
@@ -326,32 +522,64 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
 
     # processes
     remote_by_inode = {inode: (rip, rport) for rip, rport, inode in established}
+    node_inodes = chain_node_inodes(listening, rpc_ports(cfg))
     found, old = {}, {}
     for p in procs:
-        for reason in suspicious(p, remote_by_inode):
-            key = (reason, p["comm"], (p["exe"] or "")[:120])
+        for reason in suspicious(p, remote_by_inode, is_chain_node(p, node_inodes)):
+            remote = pool_remote(p, remote_by_inode) if reason == "pool_port" else ""
+            key = (reason, p["comm"], (p["exe"] or "")[:120], remote)
             found[key] = found.get(key, 0) + 1
         if outdated(p):
             old[p["comm"]] = old.get(p["comm"], 0) + 1
-    for (reason, process, exe), n in sorted(found.items()):
-        metrics.add("axioryn_suspicious_process", n, "Processes showing a sign of compromise, by reason.",
-                    reason=reason, process=process, exe=exe)
+    pools = 0
+    for (reason, process, exe, remote), n in sorted(found.items()):
+        labels = {"reason": reason, "process": process, "exe": exe}
+        if remote:  # pool_port only; the series per run are capped
+            pools += 1
+            if pools > MAX_POOL_SERIES:
+                continue
+            labels["remote"] = remote
+        metrics.add("axioryn_suspicious_process", n, "Processes showing a sign of compromise, by reason.", **labels)
     metrics.add("axioryn_suspicious_processes", sum(found.values()), "Processes showing a sign of compromise.")
+    track_app_shells(state, procs, now)
+    shells = state.get("app_shell", {})
+    metrics.add("axioryn_app_shell_spawned_total", shells.get("n", 0),
+                "Shells / network tools an app started inside a container (counted once each).", "counter")
+    for r in shells.get("recent", []):
+        metrics.add("axioryn_app_shell_timestamp_seconds", r["t"], "Recent shells / network tools started by an app in a container.",
+                    container=r["container"], process=r["process"], parent=r["parent"], cmd=r["cmd"])
     for process, n in sorted(old.items()):
         metrics.add("axioryn_processes_outdated_binary", n, "Processes running a binary an update replaced.",
                     process=process)
     metrics.add("axioryn_processes", len(procs), "Processes seen.")
+    if cfg.get("connections", True):
+        try:
+            connections.collect(metrics, procs, parse_proc_net, proc, state=state.setdefault("connections", {}),
+                                watch_file=cfg.get("connwatch_file", connections.WATCH_FILE) if proc == "/proc" else None, now=now)
+        except Exception:  # noqa: BLE001 - the service map must not stop the security checks
+            traceback.print_exc()
 
     # files
     files = state.setdefault("files", {})
     hashes = {"/" + os.path.relpath(p, root).replace(os.sep, "/"): file_hash(p) for p in watched_files(root)}
     hashes = {k: v for k, v in hashes.items() if v is not None}
-    track_files(files, hashes, now, learning)
+    own, own_at = own_files(os.path.join(cfg.get("state_dir", "/var/lib/kernelis/state"), "own-files.sha256"))
+    mtimes = {}
+    for k in hashes:
+        if OWN_UNIT.match(k):
+            try:
+                mtimes[k] = os.path.getmtime(os.path.join(root, k.lstrip("/")))
+            except OSError:
+                pass
+    track_files(files, hashes, now, learning, own, own_at, mtimes)
     for path, c in sorted(files.get("changes", {}).items()):
         metrics.add("axioryn_security_file_changes_total", c["n"], "Changes of a security-relevant file.", "counter",
                     path=path)
         metrics.add("axioryn_security_file_last_change_timestamp_seconds", c["t"],
                     "Last change of a security-relevant file.", path=path)
+    for path, c in sorted(files.get("own_changes", {}).items()):
+        metrics.add("axioryn_security_file_own_update_timestamp_seconds", c["t"],
+                    "Last time axioryn's own update rewrote one of its systemd files (not reported as a change).", path=path)
     metrics.add("axioryn_security_files_watched", len(hashes), "Security-relevant files watched.")
     users = passwd(_read(os.path.join(root, "etc/passwd")) or "")
     uid0 = [u["name"] for u in users if u["uid"] == "0"]
@@ -360,4 +588,7 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
         if name != "root":
             metrics.add("axioryn_uid0_account", 1, "Accounts other than root with uid 0.", user=name)
     metrics.add("axioryn_ld_preload_entries", ld_preload_entries(root), "Libraries in /etc/ld.so.preload.")
+    for server, kind in dns_resolvers(root):
+        metrics.add("axioryn_dns_resolver", 1, "DNS servers the host (and Docker) ask: aws_vpc / local / private / public.",
+                    server=server, kind=kind)
     state["initialized"] = True

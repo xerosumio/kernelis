@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -47,6 +48,9 @@ def test_first_run_learns_then_detects_new_source():
     assert "axioryn_ssh_login_new_source_total 1" in text
     assert "axioryn_ssh_login_failures_total 1" in text
     assert 'axioryn_ssh_login_success_total{method="publickey",user="eve"} 2' in text
+    # the login that made the source new is marked, so the alert page can name its address
+    assert 'axioryn_ssh_last_login_timestamp_seconds{method="publickey",new="1",source_ip="1.2.3.4",user="eve"}' in text
+    assert 'new="1",source_ip="203.0.113.5"' not in text
 
 
 def test_file_rotation(tmp_path):
@@ -147,6 +151,8 @@ def test_http_collect_counts_without_private_data():
     assert 'axioryn_http_request_duration_seconds_count{app="backend",method="GET",route="/api/users/:id"} 2' in text
     assert 'axioryn_http_client_requests{app="backend",client_ip="9.9.9.9"} 3' in text
     assert 'axioryn_http_clients{app="backend"} 1' in text
+    # a client's APIs only once it is busy (5 requests in the hour): none for these 3
+    assert "axioryn_http_client_route_requests" not in text
     for secret in ("hunter2", "password", "bob", "ua\""):
         assert secret not in text
     # counters keep growing across runs
@@ -243,21 +249,35 @@ def test_chain_collect_without_node_reports_nothing():
     assert m.render().strip() == ""
 
 
-def test_agent_inventory_only_with_project():
+def test_agent_inventory_only_with_group():
     import run
 
     plain = run.agent_metrics({"agent_version": "abc"}).render()
     assert 'axioryn_agent_info{version="abc"} 1' in plain
     assert "axioryn_agent_asset_info" not in plain
 
-    out = run.agent_metrics({"asset": {"project": "IDC-Prod", "role": "DB", "env": "Prod", "name": "", "app": "pg,api"}}).render()
+    out = run.agent_metrics({"asset": {"group": "IDC-Prod", "role": "DB", "env": "Prod", "name": "", "app": "pg,api"}}).render()
     line = next(x for x in out.splitlines() if x.startswith("axioryn_agent_asset_info{"))
-    assert 'project="IDC-Prod"' in line and 'role="db"' in line and 'env="prod"' in line and 'app="pg,api"' in line
+    assert 'group="IDC-Prod"' in line and 'role=' not in line and 'env="prod"' in line and 'app="pg,api"' in line
     assert 'name=""' not in line  # falls back to the host name
     assert "probe=" not in line
 
-    out = run.agent_metrics({"asset": {"project": "IDC-Prod", "probe": "10.0.0.5:2222"}}).render()
+    out = run.agent_metrics({"asset": {"group": "IDC-Prod", "probe": "10.0.0.5:2222"}}).render()
     assert 'probe="10.0.0.5:2222"' in out
+
+
+def test_agent_token_id_is_a_hash_prefix_never_the_token(tmp_path):
+    import hashlib
+    import run
+
+    tok = tmp_path / "ingest-token"
+    tok.write_text("b0a749" + "f" * 58 + "\n")
+    out = run.agent_metrics({"logs": {"token_file": str(tok)}}).render()
+    want = hashlib.sha256(("b0a749" + "f" * 58).encode()).hexdigest()[:16]
+    assert 'axioryn_agent_token{token_id="%s"} 1' % want in out
+    assert "b0a749" not in out
+    # nothing readable: no series (not a wrong one)
+    assert run.token_id({"logs": {"token_file": str(tmp_path / "missing")}}) in ("", run.token_id({}))
 
 
 def test_http_parse_proxy_formats():
@@ -369,3 +389,24 @@ def test_http_log_files_by_proxy(tmp_path, monkeypatch):
     # --http-log: only those files
     only = http_access.discover({"logs": [{"app": "shop", "path": "/x/shop.log"}]})
     assert only == [{"app": "shop", "proxy": "configured", "kind": "file", "path": "/x/shop.log"}]
+
+
+def test_http_top_clients_with_their_apis():
+    st = {}
+    line = lambda ip, path: '%s - - [x] "GET %s HTTP/1.1" 200 10 "-" "ua"' % (ip, path)
+    lines = [line("203.0.113.5", "/rpc") for _ in range(30)] + [line("203.0.113.5", "/health")] * 3 + [line("203.0.113.5", "/blocks/%d" % i) for i in range(4)]
+    lines += [line("198.51.100.9", "/rpc")] * 2  # not busy: no APIs
+    m = Metrics()
+    http_access.collect({}, m, st, lines_by_app={"nginx": lines})
+    text = m.render()
+    assert 'axioryn_http_client_requests{app="nginx",client_ip="203.0.113.5"} 37' in text
+    # counted from its 5th request on
+    assert 'axioryn_http_client_route_requests{app="nginx",client_ip="203.0.113.5",method="GET",route="/rpc"} 26' in text
+    assert 'client_ip="203.0.113.5",method="GET",route="/blocks/:id"} 4' in text
+    assert 'client_ip="203.0.113.5",method="GET",route="/health"} 3' in text
+    assert 'client_ip="198.51.100.9",method' not in text
+    # an old state (count, last) still works
+    st2 = {"clients": {"nginx": {str(int(time.time() // 3600 * 3600)): {"192.0.2.1": [7, time.time()]}}}}
+    m2 = Metrics()
+    http_access.emit_clients(st2, m2, time.time())
+    assert 'axioryn_http_client_requests{app="nginx",client_ip="192.0.2.1"} 7' in m2.render()

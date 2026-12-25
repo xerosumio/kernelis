@@ -51,6 +51,51 @@ def test_group_names():
     assert pr.group_name("beyla", "/opt/kernelis/bin/beyla (deleted)", ["/opt/kernelis/bin/beyla"]) == "beyla"
 
 
+def test_app_names():
+    node = "/home/ubuntu/.nvm/versions/node/v20.11.0/bin/node"
+    # pm2 rewrites the title into one string; its app name wins
+    assert pr.group_name("node /home/ubun", node, ["node /home/ubuntu/kms/kms-api/src/index.js"], "kms-api") == "node kms-api"
+    # without pm2: the generic script named by its directory
+    assert pr.group_name("node /home/ubun", node, ["node /home/ubuntu/kms/kms-api/src/index.js"]) == "node kms-api"
+    assert pr.group_name("node", node, ["node", "/home/ubuntu/taas-web3/packages/api/dist/server.js"]) == "node taas-web3/api"
+    assert pr.group_name("node", node, ["node", "/home/ubuntu/frontier/consortium-bridge/operator.js"]) == "node operator.js"
+    assert pr.group_name("python3", "/usr/bin/python3", ["python3", "/opt/svc/billing/main.py"]) == "python3 billing"
+    assert pr.group_name("node", node, ["node", "/srv/app/server.js"]) == "node server.js"
+
+
+def test_pm2_name_from_environ():
+    assert pr.environ_app(b"PATH=/usr/bin\0name=bridge-cimb\0pm_id=6\0HOME=/home/ubuntu\0") == "bridge-cimb"
+    # "name" alone is not pm2's
+    assert pr.environ_app(b"name=whatever\0HOME=/root\0") == ""
+    assert pr.environ_app(b"SUPERVISOR_ENABLED=1\0SUPERVISOR_PROCESS_NAME=celery-worker\0") == "celery-worker"
+
+
+def test_generic_compiled_programs():
+    # a Go binary with a real name keeps it
+    assert pr.group_name("gourd-agent", "/opt/gourd/gourd-agent", ["/opt/gourd/gourd-agent"]) == "gourd-agent"
+    # go build's "main" / a "server" binary: its process manager's name, else its directory
+    assert pr.group_name("main", "/home/ubuntu/kms/kms-svc/main", ["./main"], "kms-svc-prod") == "kms-svc-prod"
+    assert pr.group_name("server", "/opt/payments/bin/server", ["/opt/payments/bin/server", "-port", "8080"]) == "payments"
+    assert pr.is_interpreter("/opt/payments/bin/server") and not pr.is_interpreter("/usr/sbin/nginx")
+
+
+def test_systemd_service_name():
+    assert pr.unit_app("0::/system.slice/kms-api.service\n") == "kms-api"
+    assert pr.unit_app("12:pids:/system.slice/billing.service\n1:name=systemd:/system.slice/billing.service\n") == "billing"
+    # login sessions, services that only start others, containers: nothing
+    assert pr.unit_app("0::/user.slice/user-1000.slice/session-3.scope\n") == ""
+    assert pr.unit_app("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n") == ""
+    assert pr.unit_app("0::/system.slice/pm2-ubuntu.service\n") == ""
+    assert pr.unit_app("0::/system.slice/cron.service\n") == ""
+    assert pr.unit_app("0::/system.slice/docker-0123abcd.scope\n") == ""
+    # pm2 / supervisor first, then systemd
+    assert pr.app_of(b"name=bridge-cimb\0pm_id=6\0", "0::/system.slice/pm2-ubuntu.service\n") == "bridge-cimb"
+    assert pr.app_of(b"", "0::/system.slice/kms-api.service\n") == "kms-api"
+    node = "/usr/bin/node"
+    assert pr.group_name("node", node, ["node", "/opt/kms/src/index.js"], pr.app_of(b"", "0::/system.slice/kms-api.service")) == "node kms-api"
+
+
+
 def test_collect(tmp_path, monkeypatch):
     monkeypatch.setattr(pr, "_exe", fake_exe)
     root = str(tmp_path / "p1")
@@ -81,7 +126,7 @@ def test_collect(tmp_path, monkeypatch):
         20: ("postgres", "/usr/lib/postgresql/16/bin/postgres", ["postgres"], 500, start_old, 25600, 10**9 + 60 * 2**20, 10**8, dock),
     })
     m = Metrics()
-    svc = "Id=kernelis-beyla.service\nLoadState=loaded\nActiveState=failed\nNRestarts=7\n\nId=kernelis-vmagent.service\nLoadState=loaded\nActiveState=active\nNRestarts=0\n\nId=kernelis-node-exporter.service\nLoadState=not-found\nActiveState=inactive\nNRestarts=0\n"
+    svc = "Id=kernelis-vmagent.service\nLoadState=loaded\nActiveState=failed\nNRestarts=7\n\nId=kernelis-node-exporter.service\nLoadState=not-found\nActiveState=inactive\nNRestarts=0\n"
     pr.collect({}, m, state, proc=root2, now=t0 + 60, names={CID: "billing-db-1"}, run=lambda a: svc)
     text = m.render()
     line = lambda name, proc: next(l for l in text.splitlines() if l.startswith(name + "{") and 'process="%s"' % proc in l)
@@ -90,9 +135,8 @@ def test_collect(tmp_path, monkeypatch):
     assert line("axioryn_process_disk_read_bytes_per_second", "postgres").endswith(" 1048576")
     assert line("axioryn_process_disk_write_bytes_per_second", "postgres").endswith(" 0")
     assert 'container="billing-db-1"' in line("axioryn_process_cpu_cores", "postgres")
-    assert 'axioryn_agent_service_restarts_total{service="kernelis-beyla"} 7' in text
-    assert 'axioryn_agent_service_failed{service="kernelis-beyla"} 1' in text
-    assert 'axioryn_agent_service_failed{service="kernelis-vmagent"} 0' in text
+    assert 'axioryn_agent_service_restarts_total{service="kernelis-vmagent"} 7' in text
+    assert 'axioryn_agent_service_failed{service="kernelis-vmagent"} 1' in text
     assert "node_exporter" not in text  # not installed
     assert "[kswapd0]" not in text  # gone and never used anything
 

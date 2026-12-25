@@ -11,6 +11,12 @@ if [ -n "$token" ]; then
     http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null) && [ -n "$id" ] && { echo "$id"; exit 0; }
 fi
 
+# Google Cloud Compute Engine: the numeric instance id (gourd's asset id for GCE servers).
+# The metadata server answers only with the Metadata-Flavor header, so this cannot match elsewhere.
+id=$(curl -sf -m 2 -H 'Metadata-Flavor: Google' \
+  http://169.254.169.254/computeMetadata/v1/instance/id 2>/dev/null) \
+  && [ -n "$id" ] && { echo "$id"; exit 0; }
+
 # Huawei Cloud ECS (OpenStack-compatible metadata): server uuid
 id=$(curl -sf -m 2 http://169.254.169.254/openstack/latest/meta_data.json 2>/dev/null \
   | sed -n 's/.*"uuid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') && [ -n "$id" ] && { echo "$id"; exit 0; }

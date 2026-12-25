@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import socket
@@ -23,6 +24,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import agent_disk  # noqa: E402
 import app_logs  # noqa: E402
 import app_vulns  # noqa: E402
 import chain_rpc  # noqa: E402
@@ -53,25 +55,43 @@ COLLECTORS = {
 SLOW = {"vulns", "app_vulns"}
 
 
+def token_id(cfg: dict) -> str:
+    """Which ingest token this agent sends with, as the platform's Settings page names it: the first 16 hex
+    digits of the token's SHA-256 (the token itself never leaves the server). "" when it cannot be read."""
+    files = [v.get("token_file") for v in cfg.values() if isinstance(v, dict) and v.get("token_file")]
+    for path in files + ["/etc/kernelis/ingest-token"]:
+        try:
+            with open(path, encoding="utf-8") as f:
+                token = f.read().strip()
+        except OSError:
+            continue
+        if token:
+            return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    return ""
+
+
 def agent_metrics(cfg: dict) -> Metrics:
-    """Agent version, plus the server's self-reported inventory when --project was given.
+    """Agent version, plus the server's self-reported inventory when --group was given.
 
     titan turns axioryn_agent_asset_info into axioryn_asset_info for servers no cloud adapter
-    reports (on-prem, other clouds); where gourd reads the cloud tags, those win.
-    axioryn_agent_legacy_layout: the install still runs from the directories of the agent's earlier
-    name (install.sh could not move them); the compatibility code in install.sh stays until none does."""
+    reports (on-prem, other clouds); where gourd reads the cloud tags, those win."""
     m = Metrics()
     m.add("axioryn_agent_info", 1, "Kernelis agent version (hash of the collector files).",
           version=cfg.get("agent_version") or "unknown")
-    if cfg.get("legacy_layout"):
-        m.add("axioryn_agent_legacy_layout", 1, "1 if the agent still runs from the directories of its earlier name.")
+    tid = token_id(cfg)
+    if tid:  # Settings -> Agents lists the servers of each token (sha256 prefix: nothing to reuse)
+        m.add("axioryn_agent_token", 1, "Which ingest token the agent sends with (first 16 hex digits of its SHA-256).", token_id=tid)
     a = cfg.get("asset") or {}
-    if a.get("project"):
-        labels = dict(project=a["project"], role=(a.get("role") or "").lower(), env=(a.get("env") or "").lower(),
+    if a.get("group"):
+        labels = dict(group=a["group"], env=(a.get("env") or "").lower(),
                       name=a.get("name") or socket.gethostname(), app=a.get("app") or "")
         if a.get("probe"):
             labels["probe"] = a["probe"]  # address titan probes (install.sh --probe)
-        m.add("axioryn_agent_asset_info", 1, "Inventory reported by the agent itself (install.sh --project ...).", **labels)
+        m.add("axioryn_agent_asset_info", 1, "Inventory reported by the agent itself (install.sh --group ...).", **labels)
+    try:  # how much disk axioryn uses here (measured at most once an hour)
+        agent_disk.collect(cfg, m)
+    except Exception:  # noqa: BLE001 - never stops the agent's other metrics
+        traceback.print_exc()
     return m
 
 
@@ -112,6 +132,10 @@ def main(argv=None) -> int:
         if not args.only and name in SLOW:
             continue
         m = Metrics()
+        if name == "host_security":  # which port the chain node's RPC listens on (to know the node)
+            chain = cfg.get("chain")
+            if chain is not None and chain.get("enabled") is not False:
+                sub = dict(sub, chain_urls=chain.get("urls") or list(chain_rpc.DEFAULT_URLS))
         state_path = os.path.join(state_dir, name + ".json")
         state = load_state(state_path)
         start = time.time()

@@ -293,3 +293,23 @@ def test_preview_samples_are_written_not_sent(tmp_path, monkeypatch):
     rows = [__import__("json").loads(x) for x in out.read_text().splitlines()]
     assert rows == [{"_msg": "ERROR x", "app": "api", "asset_id": "a1", "stream": "pending"}]
     assert state["pending"] == []
+
+
+def test_known_noise():
+    """networkd-dispatcher on Docker hosts: harmless, never counted (from journald or a syslog file)"""
+    assert L.known_noise("networkd-dispatcher", 'ERROR:Failed to get interface "vethbdf2257" status: Command \'[\'/usr/bin/networkctl\', \'status\']\' returned non-zero exit status 1.')
+    assert L.known_noise("networkd-dispatcher", 'Interface "veth441027" not found.')
+    assert L.known_noise("syslog", 'Dec 15 15:06:01 host networkd-dispatcher[812]: Interface "veth441027" not found.')
+    assert not L.known_noise("networkd-dispatcher", 'ERROR: Failed to get interface "eth0" status')
+    # nginx: a request for a missing file (scanners), not an error of the app
+    assert L.known_noise("axioryn-nginx-1", '2026/12/21 00:51:54 [error] 50#50: *148043 "/usr/share/nginx/html/___proxy_subdomain_whm/login/index.html" is not found (2: No such file or directory), client: 198.51.100.7, server: localhost, request: "POST /___proxy_subdomain_whm/login/?login_only=1 HTTP/1.1", host: "203.0.113.10"')
+    assert L.known_noise("nginx", '2026/12/21 01:02:03 [error] 29#29: *7 open() "/usr/share/nginx/html/.env" failed (2: No such file or directory), client: 1.2.3.4, server: _, request: "GET /.env HTTP/1.1"')
+    assert not L.known_noise("nginx", '2026/12/21 01:02:03 [error] 29#29: *7 connect() failed (111: Connection refused) while connecting to upstream, client: 1.2.3.4')
+    assert not L.known_noise("myapp", 'ERROR open() "/data/x" failed (2: No such file or directory), client: 1.2.3.4')
+    assert not L.known_noise("api", 'Interface "veth441027" not found.')
+
+    run = L.Run({}, 1764000000.0)
+    run.record("networkd-dispatcher", "journald", 'Interface "veth441027" not found.', None, None)
+    assert run.errors == 0 and run.counts == {} and run.samples == []
+    run.record("api", "journald", "ERROR db down", None, None)
+    assert run.errors == 1

@@ -115,10 +115,11 @@ def process(lines, st: dict, allow: Allow, learning: bool, now: float) -> None:
         if kind == "accepted":
             key = "success|%s|%s" % (d["user"], d["method"])
             c[key] = c.get(key, 0) + 1
-            if d["ip"] not in allow and d["ip"] not in known:
+            new = d["ip"] not in allow and d["ip"] not in known
+            if new:
                 c["new_source"] = c.get("new_source", 0) + 1
                 known[d["ip"]] = now
-            recent.append({"user": d["user"], "ip": d["ip"], "method": d["method"], "t": now})
+            recent.append({"user": d["user"], "ip": d["ip"], "method": d["method"], "t": now, "new": new})
             del recent[:-RECENT_LOGINS]
         elif kind == "failed":
             c["failures"] = c.get("failures", 0) + 1
@@ -153,5 +154,6 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, lines=Non
     for r in state.get("recent", []):
         metrics.add("axioryn_ssh_last_login_timestamp_seconds", r["t"],
                     "Recent successful logins (approx. time of detection).",
-                    user=r["user"], source_ip=r["ip"], method=r["method"])
+                    user=r["user"], source_ip=r["ip"], method=r["method"],
+                    new="1" if r.get("new") else "0")  # this login made the source "new" (security.ssh_new_source)
     metrics.add("axioryn_ssh_known_sources", len(state.get("known_ips", {})), "Distinct source IPs learned.")

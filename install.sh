@@ -16,7 +16,8 @@
 # Remove it again: curl -fsSL https://<platform>/install.sh | sudo bash -s -- --uninstall
 #
 # What it installs (nothing listens on a public port; the ports are not the usual 9100 / 8429, so a
-# node_exporter, Prometheus or vmagent of your own keeps working and is never stopped, changed or removed):
+# node_exporter, Prometheus or vmagent of your own keeps working and is never stopped, changed or removed;
+# if another program uses 19100 / 18429 too, the next free port from 19100 / 18429 on is taken and kept):
 #   node_exporter  127.0.0.1:19100  host metrics + textfile collector       kernelis-node-exporter.service
 #   vmagent        127.0.0.1:18429  scrapes locally, pushes to the platform  kernelis-vmagent.service
 #                                   over HTTPS, buffers on disk (max 1GB)    (+ kernelis-vmagent-buffer.timer)
@@ -24,17 +25,15 @@
 #   collectors     every 60s        git versions, SSH logins, local backups, kernelis-collectors.timer
 #                                   API requests, error logs of every app, listening ports, suspicious
 #                                   processes, changes of security files (python3, stdlib)
+#   connwatch      every 2s         which process opened each outbound connection (service map)
 #                  every 6h         pending security updates, OS support end, kernelis-vulns.timer
-#                                   reboot needed; once a day: vulnerabilities in app dependencies and
-#                                   container images (Trivy client; the database stays on the platform)
-#   beyla          eBPF, --api only API statistics per app (Linux >= 5.8),   kernelis-beyla.service
-#                                   metrics on 127.0.0.1:19400
+#                                   reboot needed; once a day: vulnerabilities in app dependencies
+#                                   (Trivy client; container images with --scan-images; the database
+#                                   stays on the platform)
 #   updates        once a day       signed releases only                    kernelis-update.timer
 #   all units share kernelis.slice (15% of RAM, 256 MB .. 3 GB; a quarter of the CPUs)
 # Files: /opt/kernelis (programs), /etc/kernelis (settings, token, manifest), /var/lib/kernelis (state and
 # buffer), system user "kernelis", commands kernelis-update and kernelis-preview in /usr/local/bin.
-# Servers installed under the agent's earlier name are moved to these directories and this user on
-# upgrade (token, buffer and state kept; see the legacy-names block below).
 #
 # What it collects (--profile recommended, the default; every switch is kept on re-runs):
 #   always         host metrics (node_exporter), installed packages and pending security updates, top
@@ -42,19 +41,19 @@
 #   --no-logs      error logs of the apps and system log lines (journald warning and worse, auth)
 #   --no-ssh       SSH logins (successes, failures, new sources, sudo); also no auth lines in the system log
 #   --no-containers  Docker containers (state, health, restarts, CPU / memory), container logs, proxy
-#                  containers' access logs and container image scans
+#                  containers' access logs and container image scans (--scan-images)
 #   --no-http      API request statistics from proxy access logs (nginx, Apache, Traefik, Caddy, HAProxy ...)
-#   --no-trivy     vulnerabilities in app dependencies and container images (Trivy)
+#   --no-trivy     vulnerabilities in app dependencies (Trivy; container images only with --scan-images)
 #   --profile minimal   all five off at once: host metrics, packages and security updates (plus the
 #                  always-on checks above). --profile recommended turns them all back on; options given
 #                  with --profile apply on top of it (e.g. --profile minimal --ssh)
 #
 # The server's identity (asset_id) is its cloud instance ID, detected from the
-# cloud metadata service (AWS, Huawei Cloud, Alibaba Cloud). When none is found
+# cloud metadata service (AWS, Google Cloud, Huawei Cloud, Alibaba Cloud). When none is found
 # it is the hostname plus a 4-digit random number, so two machines with the same
 # hostname in one organisation stay separate. The number is saved, so a later
-# re-run keeps the same id. Project/role come from cloud tags (or from
-# --project/--role/... where Axioryn does not read the cloud).
+# re-run keeps the same id. The group comes from cloud tags (or from
+# --group/... where Axioryn does not read the cloud).
 #
 # Options:
 #   --token TOKEN          ingest token (the platform's Settings, agent tokens)
@@ -62,23 +61,17 @@
 #   --ingest URL           push URL (default <url>/api/v1/write; on a self-hosted platform host itself use
 #                          http://127.0.0.1:8427/api/v1/write)
 #   --asset-id ID          use this id instead of the cloud instance id or the generated one
-#   --project NAME         project of this server, for servers whose cloud Axioryn does not read
-#   --role ROLE            (on-prem, other clouds). Ignored where the platform reads the cloud tags:
-#   --env ENV              the cloud tags win. --project is required for the rest to apply;
-#   --name NAME            --name defaults to the host name, --app is comma separated
-#   --app APPS
-#   --probe ADDR[:PORT]    address the platform can reach this server on, for its TCP probe (port 22 by
-#                          default). Only for servers outside the clouds Axioryn reads, with --project;
-#                          cloud servers are probed at their cloud IPs. --probe "" removes it
+#   --group NAME           group of this server, for servers whose cloud Axioryn does not read
+#   --env ENV              (on-prem, other clouds). Ignored where the platform reads the cloud tags:
+#   --name NAME            the cloud tags win. --group is required for the rest to apply;
+#   --app APPS             --name defaults to the host name, --app is comma separated
+#   --probe ADDR[:PORT]    address titan can reach this server on, for its TCP probe (port 22 by
+#                          default). Shown on the server page only; "down" is the agent's heartbeat.
+#                          --probe "" removes it
 #   --scrape JOB=HOST:PORT also scrape a local exporter, e.g. substrate=127.0.0.1:9615 (repeatable)
 #   --backup ID,GLOB,EVERY watch local backup files, e.g. pg,/var/backups/pg/*.sql.gz,24h (repeatable)
 #   --ssh-allow CIDRS      comma separated "expected" SSH source ranges (office / VPN)
-#   --api PORT[=NAME]      turn on API statistics by eBPF (Beyla) for the app listening on PORT,
-#                          optionally named NAME (repeatable); --api auto: every public listening port
-#                          except 22/53. Off by default: Beyla's eBPF memory grows with the server's
-#                          processes and connections and cannot be predicted; API statistics come from
-#                          access logs (--http-log) or the load balancer instead
-#   --no-api               turn Beyla off again (the default)
+#   --api, --no-api        no longer used (API statistics by eBPF, Beyla, is gone); ignored
 #   --http-log APP=PATH    count API requests from this access log (repeatable); then only these.
 #                          Default: found by itself - nginx / Apache / Traefik / Caddy / HAProxy log
 #                          files, proxy containers in Docker, proxy services in journald
@@ -93,7 +86,13 @@
 #                          access logs, image scans); --containers turns it back on
 #   --no-http              no API statistics from proxy access logs; --http (or --http-log) turns it back on
 #   --no-security          no security checks (ports, processes, security files, security updates)
-#   --no-trivy             do not scan app dependencies and container images (Trivy); --trivy turns it back on
+#   --no-trivy             do not scan app dependencies (Trivy); --trivy turns it back on
+#   --scan-images          also scan the images of running containers (off by default: exporting and
+#                          unpacking images takes a lot of memory on the server; better scanned where
+#                          they are built, or in the registry); --no-scan-images turns it off again
+#   --govulncheck          for running Go programs, ask govulncheck whether the vulnerable function is
+#                          in the program (off by default; needs the platform's govulncheck service:
+#                          the program's function names go to it, no code); --no-govulncheck turns it off
 #   --scan-path DIR        also scan this directory for vulnerable dependencies (repeatable). Git
 #                          checkouts, running programs and running containers are found automatically
 #   --no-auto-update       no automatic upgrades (default: once a day, at a random time, to a newer
@@ -110,37 +109,17 @@
 #   --uninstall            remove what this script installed (only that) and list what was kept
 set -euo pipefail
 
-# Units of this version, and the names earlier versions used (removed on upgrade, only if they are
-# ours: see unit_is_ours). Timers first, so nothing is started again while the services stop.
+# Units of this version (--uninstall removes them, only if they are ours: see unit_is_ours). Timers
+# first, so nothing is started again while the services stop.
 UNITS="kernelis-update.timer kernelis-vulns.timer kernelis-collectors.timer kernelis-vmagent-buffer.timer kernelis-beyla-retry.timer \
 kernelis-update.service kernelis-vulns.service kernelis-collectors.service kernelis-vmagent-buffer.service kernelis-beyla-retry.service \
-kernelis-beyla.service kernelis-vmagent.service kernelis-node-exporter.service kernelis.slice"
+kernelis-beyla.service kernelis-vmagent.service kernelis-node-exporter.service kernelis-connwatch.service kernelis.slice"
 UNIT_DIR=/etc/systemd/system
 # Where it lives (main's ROOT, ETC, VAR) and who runs vmagent.
 ROOT_DIR=/opt/kernelis ETC_DIR=/etc/kernelis VAR_DIR=/var/lib/kernelis USER_NAME=kernelis
 # Signed releases: the list of file hashes (served as <platform>/farsight/$RELEASE_LIST), its first line,
 # and the identity and namespace of its signature (sign-release.sh).
 RELEASE_LIST=kernelis-release.txt RELEASE_HEADER="kernelis-agent-release 1" RELEASE_ID=kernelis-release RELEASE_NS=kernelis-agent
-
-# BEGIN legacy-names ===============================================================================
-# Installs made under the agent's earlier name: its directories, user, units, the variable its
-# updaters set when they run this script, the prefix of its metrics files, the Description= of its
-# oldest units. This block is the only place they are written (publish-oss.sh refuses them anywhere
-# else); the code that uses them reads LEGACY_*. Such an install is moved to the directories above
-# (layout_decision, migrate_layout, switch_user; kernelis-update removes the links left behind).
-# The releases those updaters fetch are signed by sign-release.sh under the old names too.
-# Delete this block and every LEGACY_* use once no server reports an agent version older than the
-# release that added it and none reports axioryn_agent_legacy_layout (an install that could not be moved).
-LEGACY="hu""luwa"
-LEGACY_ROOT=/opt/$LEGACY LEGACY_ETC=/etc/$LEGACY LEGACY_VAR=/var/lib/$LEGACY LEGACY_USER=$LEGACY
-LEGACY_UNITS="$LEGACY-update.timer $LEGACY-vulns.timer $LEGACY-collectors.timer $LEGACY-vmagent-buffer.timer $LEGACY-beyla-retry.timer \
-$LEGACY-update.service $LEGACY-vulns.service $LEGACY-collectors.service $LEGACY-vmagent-buffer.service $LEGACY-beyla-retry.service \
-$LEGACY-beyla.service $LEGACY-vmagent.service node_exporter.service $LEGACY-agent.slice"
-LEGACY_BIN="$LEGACY-vmagent-buffer $LEGACY-update"
-LEGACY_DESC="$LEGACY farsight"
-LEGACY_AUTO_UPDATE=${LEGACY^^}_AUTO_UPDATE
-LEGACY_PROM=${LEGACY}_
-# END legacy-names =================================================================================
 
 # Everything runs inside main(): with `curl | bash` the whole script is read
 # before anything executes, so a cut-off download cannot run half a script.
@@ -155,44 +134,39 @@ main() {
 
   local NODE_EXPORTER_VERSION=1.8.2
   local VM_VERSION=v1.102.1
-  # Beyla publishes no checksum list: hashes pinned here (sha256 of the release tarballs).
-  local BEYLA_VERSION=v3.40.0
-  local BEYLA_SHA256_amd64=e950bec811cf46dbb67c99f02e7b9e4c15833b13c030736fda03efcdb0abe65c
-  local BEYLA_SHA256_arm64=5aa74b1cf536eadf213e97fa7bb1993cce458195083e5adcdcd267f950f2eb9a
   # Trivy client (app dependency / image vulnerabilities); sha256 from the release's checksum list.
   local TRIVY_VERSION=0.76.2
   local TRIVY_SHA256_amd64=bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
   local TRIVY_SHA256_arm64=ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3
-  # Local ports, loopback only. Not 9100 / 8429 / 9400: those are where people run their own exporters.
-  local NODE_EXPORTER_PORT=19100 VMAGENT_PORT=18429 BEYLA_PORT=19400
+  # govulncheck (golang.org/x/vuln; only with --govulncheck). Go publishes no binaries of it: the platform's
+  # govulncheck service builds this version (titan/govulncheck/Dockerfile) and serves it; the sha256 below is
+  # of a reproducible build anyone can repeat (same bytes on any machine):
+  #   GOTOOLCHAIN=go1.27.5 CGO_ENABLED=0 GOFLAGS=-trimpath GOOS=linux GOARCH=amd64|arm64 \
+  #     go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+  local GOVULNCHECK_VERSION=1.11.0
+  local GOVULNCHECK_SHA256_amd64=de9d97771404933fe58268cd75e83f7a99b9cd4e8f42864578bcf996beda22b5
+  local GOVULNCHECK_SHA256_arm64=7335d618164db65c6459d118bca9f2990df4bb3b353a37ac856ca2255556cbc7
+  # Local ports, loopback only. Not 9100 / 8429: those are where people run their own exporters. A
+  # port another program already uses is replaced by the next free one (choose_ports); the choice is
+  # kept in install.conf for the next runs.
+  local NODE_EXPORTER_PORT=19100 VMAGENT_PORT=18429
 
-  # Where it lives. An install made under the agent's earlier name is moved here on this run
-  # (LAYOUT=migrate; until then its files are where CUR_ROOT / CUR_ETC point and owned by FILE_USER),
-  # or, where moving it is not safe, used where it is (LAYOUT=keep ..., LEGACY_LAYOUT=1).
-  local ROOT=$ROOT_DIR ETC=$ETC_DIR VAR=$VAR_DIR AGENT_USER=$USER_NAME FILE_USER=$USER_NAME LEGACY_LAYOUT="" LAYOUT
-  LAYOUT=$(layout_decision)
-  local CUR_ROOT=$ROOT CUR_ETC=$ETC
-  case "$LAYOUT" in
-    migrate) CUR_ROOT=$LEGACY_ROOT CUR_ETC=$LEGACY_ETC ;;
-    keep*) ROOT=$LEGACY_ROOT ETC=$LEGACY_ETC VAR=$LEGACY_VAR AGENT_USER=$LEGACY_USER LEGACY_LAYOUT=1
-           CUR_ROOT=$ROOT CUR_ETC=$ETC ;;
-  esac
-  # who owns the files now: the earlier user until switch_user (also after a move that stopped half-way)
-  [ "$(stat -c %U "$CUR_ETC/ingest-token" 2>/dev/null)" = "$LEGACY_USER" ] && FILE_USER=$LEGACY_USER
-  [ -z "$LEGACY_LAYOUT" ] || FILE_USER=$AGENT_USER
+  # Where it lives, and who runs vmagent.
+  local ROOT=$ROOT_DIR ETC=$ETC_DIR VAR=$VAR_DIR AGENT_USER=$USER_NAME
   local CONF=$ETC/install.conf
-  local COLLECTORS="run.py common.py masking.py bip39_english.txt git_version.py ssh_login.py local_backup.py http_access.py chain_rpc.py app_logs.py host_security.py firewall.py docker_containers.py processes.py vulns.py app_vulns.py detect_asset_id.sh"
-  # set by kernelis-update when it runs this script (LEGACY_AUTO_UPDATE: by the updaters of earlier versions)
-  local AUTO="${KERNELIS_AUTO_UPDATE:-${!LEGACY_AUTO_UPDATE:-}}"
+  local COLLECTORS="run.py common.py masking.py bip39_english.txt git_version.py ssh_login.py local_backup.py http_access.py chain_rpc.py app_logs.py host_security.py firewall.py connections.py connwatch.py docker_containers.py processes.py vulns.py app_vulns.py javadb.py gosymbols.py agent_disk.py detect_asset_id.sh"
+  # set by kernelis-update when it runs this script
+  local AUTO="${KERNELIS_AUTO_UPDATE:-}"
 
   # ---------------------------------------------------------- settings
   # Previous run's settings are the defaults, so a bare re-run upgrades in place.
-  local TOKEN="" URL="" INGEST="" ASSET_ID="" SCRAPE="" BACKUPS="" SSH_ALLOW="" HTTP_LOGS="" API_PORTS="" NO_API="" LOG_FILES="" NO_LOGS="" NO_SECURITY="" NO_TRIVY="" SCAN_PATHS="" NO_AUTO_UPDATE=""
+  local TOKEN="" URL="" INGEST="" ASSET_ID="" SCRAPE="" BACKUPS="" SSH_ALLOW="" HTTP_LOGS="" LOG_FILES="" NO_LOGS="" NO_SECURITY="" NO_TRIVY="" SCAN_PATHS="" NO_AUTO_UPDATE="" SCAN_IMAGES="" GOVULNCHECK=""
   local NO_SSH="" NO_CONTAINERS="" NO_HTTP="" PROFILE=""
-  local PROJECT="" ROLE="" ENV="" NAME="" APPS="" PROBE=""
+  local GROUP="" ENV="" NAME="" APPS="" PROBE=""
   local conf_read=""
+  migrate_conf "$CONF"
   # shellcheck disable=SC1090
-  [ -r "$CUR_ETC/install.conf" ] && . "$CUR_ETC/install.conf" && conf_read=1
+  [ -r "$ETC/install.conf" ] && . "$ETC/install.conf" && conf_read=1
   [ -n "$PLATFORM_URL" ] && URL=$PLATFORM_URL
 
   # --profile first: it sets the collection switches at once, the options given with it apply on top
@@ -208,17 +182,19 @@ main() {
     prev=$a
   done
 
-  local mode=install full="" require_signed="" new_scrape=0 new_backups=0 new_http=0 new_api=0 new_logs=0 new_scan=0
+  local mode=install full="" require_signed="" new_scrape=0 new_backups=0 new_http=0 new_logs=0 new_scan=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --token) TOKEN=${2:?}; shift 2 ;;
       --url) URL=${2%/}; shift 2 ;;
       --ingest) INGEST=${2:?}; shift 2 ;;
       --asset-id) ASSET_ID=${2:?}; shift 2 ;;
-      --project|--role|--env|--name|--app)
+      --project) die "--project was renamed to --group" ;;
+      --role) die "--role was removed: leave it out" ;;
+      --group|--env|--name|--app)
         [[ "$2" =~ ^[A-Za-z0-9_.,:@\ -]*$ ]] || die "$1: letters, digits and _ . , : @ - only, got '$2'"
         case "$1" in
-          --project) PROJECT=$2 ;; --role) ROLE=$2 ;; --env) ENV=$2 ;; --name) NAME=$2 ;; --app) APPS=$2 ;;
+          --group) GROUP=$2 ;; --env) ENV=$2 ;; --name) NAME=$2 ;; --app) APPS=$2 ;;
         esac
         shift 2 ;;
       --probe)
@@ -233,11 +209,9 @@ main() {
         [[ "$2" =~ ^[^,]+,[^,]+,[0-9]+[smhd]$ ]] || die "--backup wants ID,GLOB,EVERY (e.g. 24h), got '$2'"
         BACKUPS="$BACKUPS|$2"; shift 2 ;;
       --ssh-allow) SSH_ALLOW=$2; shift 2 ;;
-      --api)
-        [ $new_api = 1 ] || { API_PORTS=""; new_api=1; }
-        [[ "$2" =~ ^([0-9]{1,5}(=[A-Za-z0-9_.-]+)?|auto)$ ]] || die "--api wants PORT, PORT=NAME or auto, got '$2'"
-        API_PORTS="$API_PORTS $2"; NO_API=""; shift 2 ;;
-      --no-api) NO_API=1; API_PORTS=""; shift ;;
+      # API statistics by eBPF (Beyla) is gone: old commands still work, the option does nothing
+      --api) log "--api is no longer used (Beyla is gone): ignored"; shift 2 ;;
+      --no-api) shift ;;
       --http-log)
         [ $new_http = 1 ] || { HTTP_LOGS=""; new_http=1; }
         [[ "$2" =~ ^[A-Za-z0-9_.-]+=/[^|[:space:]]+$ ]] || die "--http-log wants APP=/path/to/access.log, got '$2'"
@@ -260,6 +234,10 @@ main() {
       --no-auto-update) NO_AUTO_UPDATE=1; shift ;;
       --auto-update) NO_AUTO_UPDATE=""; shift ;;
       --trivy) NO_TRIVY=""; shift ;;
+      --scan-images) SCAN_IMAGES=1; shift ;;
+      --no-scan-images) SCAN_IMAGES=""; shift ;;
+      --govulncheck) GOVULNCHECK=1; shift ;;
+      --no-govulncheck) GOVULNCHECK=""; shift ;;
       --scan-path)
         [ $new_scan = 1 ] || { SCAN_PATHS=""; new_scan=1; }
         [[ "$2" =~ ^/[^|[:space:]]*$ ]] || die "--scan-path wants an absolute directory, got '$2'"
@@ -282,15 +260,17 @@ main() {
     [ -f "$src/run.py" ] || src=""
   fi
 
-  local trivy=""
+  local trivy="" govulncheck=""
   [ -z "$NO_SECURITY" ] && [ -z "$NO_TRIVY" ] && trivy=1
-  local want_api=""
-  [ -n "${API_PORTS// /}" ] && [ -z "$NO_API" ] && want_api=1
+  # govulncheck works on Trivy's Go rows: only with Trivy
+  [ -n "$trivy" ] && [ -n "$GOVULNCHECK" ] && govulncheck=1
 
   # resource ceilings for this host (see "systemd" below)
-  local mem_mb agent_mem_mb agent_mem_high_mb beyla_mem_mb cpus agent_cpu scan_mem_mb scan_mem_high_mb scan_go_mb scan_cpu
+  local mem_mb agent_mem_mb cpus agent_cpu scan_mem_mb scan_mem_high_mb scan_go_mb scan_cpu
   local col_mem_mb vma_mem_mb nx_mem_mb upd_mem_mb half_cpu
-  limits "$want_api"
+  limits
+
+  case "$mode" in install|plan) choose_ports ;; esac
 
   case "$mode" in
     uninstall)
@@ -338,35 +318,15 @@ main() {
   # What this run creates outside its own directories, for --uninstall ($ETC/manifest).
   local MANIFEST="" REMOVED="" KEPT=""
 
-  # ---------------------------------------------------------- earlier name: move the install here
-  # Renamed in place (same filesystem: token, vmagent's buffer, collector state and settings stay as
-  # they are), a link left at each old path for the updater of the earlier version that may be running
-  # this script (it writes its stamp there when this returns); kernelis-update removes the links on its
-  # next run. Files stay with the old user until switch_user, right before the units restart.
-  # Anything that fails puts everything back and the install goes on in the old directories.
-  case "$LAYOUT" in
-    migrate)
-      if migrate_layout; then
-        log "moved $LEGACY_ROOT, $LEGACY_ETC, $LEGACY_VAR to $ROOT, $ETC, $VAR (links at the old paths until the next update check)"
-        CUR_ROOT=$ROOT CUR_ETC=$ETC
-      else
-        log "warning: could not move the install from $LEGACY_ROOT: it stays there"
-        LAYOUT="keep (moving failed)" ROOT=$LEGACY_ROOT ETC=$LEGACY_ETC VAR=$LEGACY_VAR AGENT_USER=$LEGACY_USER FILE_USER=$LEGACY_USER LEGACY_LAYOUT=1
-        CUR_ROOT=$ROOT CUR_ETC=$ETC CONF=$LEGACY_ETC/install.conf
-      fi ;;
-    keep*) log "keeps its directories $ROOT, $ETC, $VAR and user $AGENT_USER: ${LAYOUT#keep }" ;;
-  esac
-
   # ---------------------------------------------------------- layout
   if ! id "$AGENT_USER" >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "$AGENT_USER"
     track user "$AGENT_USER"
   fi
-  [ -n "$LEGACY_LAYOUT" ] && track user "$AGENT_USER" # created by an earlier version of this script
   install -d -m 0755 "$ROOT/bin" "$ROOT/farsight" "$VAR" "$VAR/textfile"
-  install -d -m 0750 -g "$FILE_USER" "$ETC"
+  install -d -m 0750 -g "$AGENT_USER" "$ETC"
   install -d -m 0700 "$VAR/state"
-  install -d -m 0700 -o "$FILE_USER" -g "$FILE_USER" "$VAR/vmagent"
+  install -d -m 0700 -o "$AGENT_USER" -g "$AGENT_USER" "$VAR/vmagent"
   track dir "$ROOT"; track dir "$ETC"; track dir "$VAR"
 
   # ---------------------------------------------------------- collectors
@@ -380,8 +340,6 @@ main() {
   AGENT_VERSION=$(cd "$ROOT/farsight" && cat $COLLECTORS | sha256sum | cut -c1-12)
   log "agent version $AGENT_VERSION"
   log "collectors installed"
-  # the earlier collectors' metrics files: node_exporter would send both (again after the first run, below)
-  rm -f "$VAR/textfile/$LEGACY_PROM"*.prom
 
   # ---------------------------------------------------------- identity
   if [ -z "$ASSET_ID" ]; then
@@ -424,45 +382,6 @@ main() {
     log "vmagent $VM_VERSION installed"
   fi
 
-  # Beyla: API statistics by eBPF (any language, HTTPS included), needs Linux >= 5.8. Only when asked
-  # for (--api): its eBPF memory grows with the processes and connections it watches, cannot be
-  # predicted, and near its limit it re-reads its files over and over (high iowait). A server that
-  # got it automatically before loses it on its next update; --api auto brings it back.
-  local api="" api_auto="" api_named="" p
-  if [ -z "$API_PORTS" ]; then
-    { [ -f "$UNIT_DIR/kernelis-beyla.service" ] || [ -f "$UNIT_DIR/$LEGACY-beyla.service" ]; } \
-      && log "API statistics by eBPF (Beyla) is now off unless asked for: removing it (turn it on with --api auto or --api PORT)"
-  elif [ -z "$NO_API" ]; then
-    local kmaj kmin
-    IFS=. read -r kmaj kmin _ <<<"$(uname -r)"
-    kmin=${kmin%%[!0-9]*}
-    if [ "$kmaj" -gt 5 ] || { [ "$kmaj" -eq 5 ] && [ "${kmin:-0}" -ge 8 ]; }; then
-      for p in $API_PORTS; do
-        if [ "$p" = auto ]; then api_auto="$api_auto $(detect_app_ports)"
-        elif [[ "$p" == *=* ]]; then api_named="$api_named $p"; else api_auto="$api_auto $p"; fi
-      done
-      [ "${mem_mb:-0}" -lt 4096 ] && log "warning: Beyla on a server with ${mem_mb} MB of memory: it may not fit in its share (300 MB) and then keeps reading the disk"
-      if [ -n "${api_auto// /}${api_named// /}" ]; then
-        api=1
-      else
-        log "API statistics: no app listening on a public port; Beyla skipped (use --api PORT)"
-      fi
-    else
-      log "API statistics: kernel $(uname -r) is older than 5.8; skipped"
-    fi
-  fi
-  limits "$api"
-  if [ -n "$api" ] && [ "$(cat "$ROOT/bin/.beyla-version" 2>/dev/null)" != "$BEYLA_VERSION" ]; then
-    local by="beyla-linux-$arch-$BEYLA_VERSION.tar.gz" want
-    fetch "https://github.com/grafana/beyla/releases/download/$BEYLA_VERSION/$by" "$tmp/$by"
-    want="BEYLA_SHA256_$arch"
-    [ "$(sha256sum "$tmp/$by" | awk '{print $1}')" = "${!want}" ] || die "checksum mismatch for $by"
-    tar -xzf "$tmp/$by" -C "$tmp" beyla
-    install -m 0755 "$tmp/beyla" "$ROOT/bin/beyla"
-    echo "$BEYLA_VERSION" >"$ROOT/bin/.beyla-version"
-    log "beyla $BEYLA_VERSION installed"
-  fi
-
   # Trivy client: analyses this server's apps and images; the platform's trivy server has the database.
   if [ -n "$trivy" ] && [ "$(cat "$ROOT/bin/.trivy-version" 2>/dev/null)" != "$TRIVY_VERSION" ]; then
     local tarch tt want
@@ -476,16 +395,37 @@ main() {
     echo "$TRIVY_VERSION" >"$ROOT/bin/.trivy-version"
     log "trivy $TRIVY_VERSION installed"
   fi
+  # left in /tmp by older agents' scans (where /tmp is a tmpfs, hundreds of MB of memory nothing
+  # reclaims); only on a server where this agent has scanned before (its trivy-cache is there), so a
+  # Trivy of the customer's own is never touched
+  [ -d "$VAR/trivy-cache" ] && clean_trivy_tmp /tmp
   if [ -n "$trivy" ]; then
     install -d -m 0700 "$VAR/trivy-cache"
   else
     rm -rf "$ROOT/bin/trivy" "$ROOT/bin/.trivy-version" "$VAR/trivy-cache"
   fi
+  # govulncheck (--govulncheck): from the platform's govulncheck service (behind the ingest gateway, this
+  # server's token), checked against the pinned sha256 of the reproducible build. Not there (the service is
+  # not run on this platform): left off for this run, the rest of the install goes on.
+  if [ -n "$govulncheck" ] && [ "$(cat "$ROOT/bin/.govulncheck-version" 2>/dev/null)" != "$GOVULNCHECK_VERSION" ]; then
+    local gv="$tmp/govulncheck" gwant="GOVULNCHECK_SHA256_$arch"
+    if curl -fsSL --retry 3 --connect-timeout 10 -H "Authorization: Bearer $TOKEN" -o "$gv" \
+        "${INGEST%/api/v1/write}/govulncheck/bin/linux-$arch?v=$GOVULNCHECK_VERSION"; then
+      [ "$(sha256sum "$gv" | awk '{print $1}')" = "${!gwant}" ] || die "checksum mismatch for govulncheck $GOVULNCHECK_VERSION"
+      install -m 0755 "$gv" "$ROOT/bin/govulncheck"
+      echo "$GOVULNCHECK_VERSION" >"$ROOT/bin/.govulncheck-version"
+      log "govulncheck $GOVULNCHECK_VERSION installed"
+    else
+      log "warning: govulncheck is not served by the platform (its govulncheck service is opt-in); left off"
+      govulncheck=""
+    fi
+  fi
+  [ -n "$govulncheck" ] || rm -f "$ROOT/bin/govulncheck" "$ROOT/bin/.govulncheck-version"
 
   # ---------------------------------------------------------- config
   umask 027
   printf '%s' "$TOKEN" >"$ETC/ingest-token"
-  chown "$FILE_USER:$FILE_USER" "$ETC/ingest-token"
+  chown "$AGENT_USER:$AGENT_USER" "$ETC/ingest-token"
   chmod 0600 "$ETC/ingest-token"
 
   {
@@ -497,43 +437,31 @@ main() {
     echo "    static_configs:"
     echo "      - targets: [\"127.0.0.1:$NODE_EXPORTER_PORT\"]"
     local t
-    if [ -n "$api" ]; then
-      echo "  - job_name: beyla"
-      echo "    static_configs:"
-      echo "      - targets: [\"127.0.0.1:$BEYLA_PORT\"]"
-    fi
     for t in $SCRAPE; do
       echo "  - job_name: ${t%%=*}"
       echo "    static_configs:"
       echo "      - targets: [\"${t#*=}\"]"
     done
   } >"$ETC/vmagent.yml"
-  chgrp "$FILE_USER" "$ETC/vmagent.yml"
+  chgrp "$AGENT_USER" "$ETC/vmagent.yml"
   chmod 0640 "$ETC/vmagent.yml"
 
-  farsight_json "$VAR" "$ETC" "$ASSET_ID" "$AGENT_VERSION" "$trivy" "$LEGACY_LAYOUT" >"$ETC/farsight.json"
+  farsight_json "$VAR" "$ETC" "$ASSET_ID" "$AGENT_VERSION" "$trivy" >"$ETC/farsight.json"
   chmod 0640 "$ETC/farsight.json"
 
   # Settings for the next run (root only).
   {
     printf 'TOKEN=%q\nURL=%q\nINGEST=%q\nASSET_ID=%q\n' "$TOKEN" "$URL" "$INGEST" "$ASSET_ID"
-    printf 'SCRAPE=%q\nBACKUPS=%q\nSSH_ALLOW=%q\nHTTP_LOGS=%q\nAPI_PORTS=%q\nNO_API=%q\n' "$SCRAPE" "$BACKUPS" "$SSH_ALLOW" "$HTTP_LOGS" "$API_PORTS" "$NO_API"
+    printf 'SCRAPE=%q\nBACKUPS=%q\nSSH_ALLOW=%q\nHTTP_LOGS=%q\n' "$SCRAPE" "$BACKUPS" "$SSH_ALLOW" "$HTTP_LOGS"
     printf 'LOG_FILES=%q\nNO_LOGS=%q\nNO_SECURITY=%q\nNO_TRIVY=%q\nSCAN_PATHS=%q\nNO_AUTO_UPDATE=%q\n' "$LOG_FILES" "$NO_LOGS" "$NO_SECURITY" "$NO_TRIVY" "$SCAN_PATHS" "$NO_AUTO_UPDATE"
     printf 'PROFILE=%q\nNO_SSH=%q\nNO_CONTAINERS=%q\nNO_HTTP=%q\n' "$PROFILE" "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP"
-    printf 'PROJECT=%q\nROLE=%q\nENV=%q\nNAME=%q\nAPPS=%q\nPROBE=%q\n' "$PROJECT" "$ROLE" "$ENV" "$NAME" "$APPS" "$PROBE"
+    printf 'NODE_EXPORTER_PORT=%q\nVMAGENT_PORT=%q\nSCAN_IMAGES=%q\nGOVULNCHECK=%q\n' "$NODE_EXPORTER_PORT" "$VMAGENT_PORT" "$SCAN_IMAGES" "$GOVULNCHECK"
+    printf 'GROUP=%q\nENV=%q\nNAME=%q\nAPPS=%q\nPROBE=%q\n' "$GROUP" "$ENV" "$NAME" "$APPS" "$PROBE"
   } >"$CONF"
   chmod 0600 "$CONF"
   umask 022
 
   # ---------------------------------------------------------- systemd
-  # A moved install (this run, or one that stopped half-way): files of the earlier user go to the
-  # agent's user now, right before the units restart with it.
-  if [ -z "$LEGACY_LAYOUT" ] && id "$LEGACY_USER" >/dev/null 2>&1; then
-    FILE_USER=$LEGACY_USER
-    switch_user
-  fi
-  FILE_USER=$AGENT_USER
-
   # One cgroup envelope for every agent unit (kernelis.slice): limits scale with this host (re-run
   # install after RAM changes); see limits() for the numbers.
   write_unit kernelis.slice <<EOF
@@ -543,9 +471,11 @@ Documentation=man:systemd.resource-control(5)
 Before=slices.target
 
 [Slice]
-# ~15% of RAM for all monitoring units together (${agent_mem_mb}M here); under pressure scans slow or retry
+# ~15% of RAM for all monitoring units together (${agent_mem_mb}M here); under pressure scans slow or retry.
+# No MemoryHigh here: over it the kernel slows every unit in the slice, node_exporter and vmagent too
+# (a scan's leftover page cache once kept a server without metrics). Each unit has its own.
 MemoryMax=${agent_mem_mb}M
-MemoryHigh=${agent_mem_high_mb}M
+MemoryHigh=infinity
 # a quarter of the ${cpus} CPU(s)
 CPUQuota=${agent_cpu}%
 EOF
@@ -562,6 +492,8 @@ ExecStart=$ROOT/bin/node_exporter --web.listen-address=127.0.0.1:$NODE_EXPORTER_
 Restart=always
 RestartSec=5
 MemoryMax=${nx_mem_mb}M
+# reclaimed last when the slice is full (the scans and their page cache go first)
+MemoryLow=48M
 Environment=GOMEMLIMIT=$(( nx_mem_mb * 70 / 100 ))MiB
 CPUQuota=20%
 Nice=10
@@ -595,6 +527,7 @@ RestartSec=5
 # with 22 GB free, otherwise in memory: kernelis-vmagent-buffer) is written slowly and sent back at most
 # 2 MB/s after an outage, not as fast as the network allows
 MemoryMax=${vma_mem_mb}M
+MemoryLow=96M
 Environment=GOMEMLIMIT=$(( vma_mem_mb * 70 / 100 ))MiB
 CPUQuota=${half_cpu}%
 Nice=10
@@ -712,6 +645,30 @@ IOReadBandwidthMax=/ 20M
 TimeoutStartSec=120
 EOF
 
+  # which process opened each outbound connection, every 2 s (connwatch.py): names closed
+  # connections and short programs (apt, curl ...) on the service map; part of the security
+  # collector, so it runs with security and containers on (see "connections" in farsight.json)
+  write_unit kernelis-connwatch.service <<EOF
+[Unit]
+Description=Kernelis connection watcher (which process opened each connection, for the service map)
+
+[Service]
+Slice=kernelis.slice
+Type=simple
+# root: reads other users' /proc/<pid>/fd
+ExecStart=/usr/bin/python3 $ROOT/farsight/connwatch.py --out $VAR/state/connwatch.json
+Restart=always
+RestartSec=30
+MemoryMax=96M
+MemoryHigh=80M
+CPUQuota=5%
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   write_unit kernelis-collectors.timer <<EOF
 [Unit]
 Description=Run Kernelis collectors every minute
@@ -739,6 +696,13 @@ ExecStart=/usr/bin/python3 $ROOT/farsight/run.py -c $ETC/farsight.json --only vu
 MemoryMax=${scan_mem_mb}M
 MemoryHigh=${scan_mem_high_mb}M
 Environment=GOMEMLIMIT=${scan_go_mb}MiB
+#   temporary files (Trivy unpacks jars; the Java database fetched from titan is unpacked there too) on disk, not in /tmp: where
+#   /tmp is a tmpfs they were memory nothing could reclaim (shmem), charged to the agent; cleared
+#   before and after every run
+Environment=TMPDIR=$VAR/tmp
+ExecStartPre=/bin/rm -rf $VAR/tmp
+ExecStartPre=/bin/mkdir -m 0700 $VAR/tmp
+ExecStopPost=/bin/rm -rf $VAR/tmp
 #   CPU: ${scan_cpu}% at most, and last in line (apps first, then the other agent units)
 CPUQuota=${scan_cpu}%
 CPUWeight=10
@@ -749,7 +713,7 @@ IOSchedulingClass=idle
 IOWeight=10
 IOReadBandwidthMax=/ 20M
 IOWriteBandwidthMax=/ 20M
-# Trivy may scan for up to 40 minutes per run (the rest waits for the next run)
+# Trivy may scan for up to 40 minutes per run (the rest waits for the next run), plus the Java DB lookups on titan (a few seconds; hashing the jars is bounded to 2 minutes)
 TimeoutStartSec=3600
 EOF
 
@@ -766,84 +730,14 @@ RandomizedDelaySec=30min
 WantedBy=timers.target
 EOF
 
-  if [ -n "$api" ]; then
-    {
-      echo "# Written by the Kernelis installer (install.sh). Re-run install.sh to change (--api PORT[=NAME] / --no-api)."
-      echo "log_level: warn"
-      echo "discovery:"
-      echo "  instrument:"
-      local ports
-      ports=$(echo $api_auto | tr ' ' ',')
-      [ -z "$ports" ] || printf '    - open_ports: "%s"\n' "$ports"
-      for p in $api_named; do
-        printf '    - open_ports: "%s"\n      name: "%s"\n' "${p%%=*}" "${p#*=}"
-      done
-      echo "routes:"
-      echo "  unmatched: low-cardinality   # ids in paths become *"
-      echo "prometheus_export:"
-      echo "  port: $BEYLA_PORT                  # reachable from this host only (systemd IPAddressDeny)"
-    } >"$ETC/beyla.yml"
-    chmod 0640 "$ETC/beyla.yml"
-    write_unit kernelis-beyla.service <<EOF
-[Unit]
-Description=Beyla eBPF API statistics (Kernelis)
-After=network-online.target
-# a Beyla that keeps dying is given up after 3 tries in an hour instead of starting again and
-# again; kernelis-beyla-retry.timer tries it once more every 30 minutes (it recovers by itself
-# once the cause is gone). Alert: host.agent_service_failed (given up, or > 2 restarts in an hour)
-StartLimitIntervalSec=3600
-StartLimitBurst=3
-
-[Service]
-Slice=kernelis.slice
-ExecStart=$ROOT/bin/beyla -config $ETC/beyla.yml
-Restart=on-failure
-RestartSec=60
-# within the agent slice: Beyla alone up to half of it (300 MB .. 1.5 GB). Before the limit Go
-# frees memory harder (GOMEMLIMIT, 70%) and the kernel slows it (MemoryHigh, 85%); its eBPF maps
-# count too but neither can shrink those
-MemoryMax=${beyla_mem_mb}M
-MemoryHigh=$(( beyla_mem_mb * 85 / 100 ))M
-Environment=GOMEMLIMIT=$(( beyla_mem_mb * 70 / 100 ))MiB
-CPUQuota=25%
-Nice=10
-# near its memory limit Beyla re-reads its files from disk over and over: keep that from
-# starving the disk (sshd, the apps) - lowest disk priority and at most 5 MB/s of reads
-IOWeight=10
-IOSchedulingClass=idle
-IOReadBandwidthMax=/ 5M
-# its metrics port must not be reachable from outside
-IPAddressDeny=any
-IPAddressAllow=localhost
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    # a given-up Beyla (failed) is started again every 30 minutes; a stopped one (by hand) is left alone
-    write_unit kernelis-beyla-retry.service <<EOF
-[Unit]
-Description=Start a given-up Beyla again (Kernelis)
-
-[Service]
-Slice=kernelis.slice
-Type=oneshot
-ExecStart=/bin/sh -c 'if systemctl is-failed --quiet kernelis-beyla.service; then echo "Beyla was given up: starting it again"; systemctl reset-failed kernelis-beyla.service; systemctl start --no-block kernelis-beyla.service; fi'
-EOF
-    write_unit kernelis-beyla-retry.timer <<EOF
-[Unit]
-Description=Kernelis: every 30 minutes, start a given-up Beyla again
-
-[Timer]
-OnBootSec=30min
-OnUnitActiveSec=30min
-
-[Install]
-WantedBy=timers.target
-EOF
-  else
-    remove_units kernelis-beyla-retry.timer kernelis-beyla-retry.service kernelis-beyla.service
-    rm -f "$ETC/beyla.yml" "$ROOT/bin/beyla" "$ROOT/bin/.beyla-version"
+  # API statistics by eBPF (Beyla) is gone: its eBPF memory grew with the server's processes and
+  # connections and could not be predicted. An install that has it loses it here (units, config and
+  # program). API statistics come from access logs (--http-log, found by themselves) and the load balancer.
+  if [ -f "$UNIT_DIR/kernelis-beyla.service" ] || [ -f "$ROOT/bin/beyla" ]; then
+    log "removing Beyla (API statistics by eBPF is gone)"
   fi
+  remove_units kernelis-beyla-retry.timer kernelis-beyla-retry.service kernelis-beyla.service
+  rm -f "$ETC/beyla.yml" "$ROOT/bin/beyla" "$ROOT/bin/.beyla-version"
 
   # ---------------------------------------------------------- automatic updates
   # Once a day (random time per server) kernelis-update fetches the signed release list from the
@@ -885,7 +779,6 @@ EOF
 # (kernelis-update.timer, once a day).
 #   kernelis-update            check, upgrade if needed
 #   kernelis-update --stamp    only record the release the platform serves now (install.sh calls this)
-#   kernelis-update --cleanup  only finish moving an install from its earlier directories (install.sh calls this)
 set -euo pipefail
 ETC=__ETC__ VAR=__VAR__
 PINNED=__FP__
@@ -894,36 +787,6 @@ LIST=__LIST__ HEADER="__HEADER__" ID=__ID__ NS=__NS__
 UNIT_DIR=/etc/systemd/system
 log() { echo "kernelis-update: $*" >&2; }
 
-link_target() { [ -L "$1" ] && readlink "$1"; }  # PATH -> where the link points (nothing if not a link)
-
-# Finish moving an install made under the agent's earlier name. install.sh listed what it left behind
-# ($VAR/state/legacy-cleanup): "link OLD NEW" (a link at the old path, for the updater that ran it) and
-# "user OLD" (the old system user). A link goes once no unit file uses its path, the user once nothing
-# runs as it; what cannot go yet is tried again on the next run.
-legacy_cleanup() {
-  local f=$VAR/state/legacy-cleanup kind a b left=""
-  [ -s "$f" ] || return 0
-  while read -r kind a b; do
-    case "$kind" in
-      link)
-        [ "$(link_target "$a" || true)" = "$b" ] || continue
-        if grep -qsF "$a/" "$UNIT_DIR"/*.service "$UNIT_DIR"/*.timer; then left+="$kind $a $b"$'\n'; continue; fi
-        if rm -f "$a"; then log "removed $a (a link to $b, left by the move)"; else left+="$kind $a $b"$'\n'; fi ;;
-      user)
-        id "$a" >/dev/null 2>&1 || continue
-        if ps -o pid= -u "$a" 2>/dev/null | grep -q .; then left+="$kind $a"$'\n'; continue; fi
-        if userdel "$a" 2>/dev/null; then log "removed user $a (files moved to the agent's user)"; else left+="$kind $a"$'\n'; fi ;;
-    esac
-  done <"$f"
-  if [ -n "$left" ]; then printf '%s' "$left" >"$f"; else rm -f "$f"; fi
-}
-
-if [ "${1:-}" = "--cleanup" ]; then
-  exec 9>"$VAR/state/update.lock"
-  flock -n 9 || exit 0  # an update is running (perhaps the earlier updater): the next run cleans up
-  legacy_cleanup
-  exit 0
-fi
 URL=""
 # shellcheck disable=SC1091
 . "$ETC/install.conf"
@@ -931,7 +794,6 @@ log "checking for a signed release"
 [ -n "$URL" ] || { log "no platform URL in $ETC/install.conf (installed from a checkout?): nothing to do"; exit 0; }
 exec 9>"$VAR/state/update.lock"
 flock -n 9 || { log "another update is running"; exit 0; }
-legacy_cleanup
 [ -s "$ETC/release.pub" ] || { log "no release key ($ETC/release.pub): automatic updates need a signed release; re-run install.sh by hand once one is published"; exit 0; }
 key=$(awk '{for (i = 1; i < NF; i++) if ($i == "ssh-ed25519") {print $(i + 1); exit}}' "$ETC/release.pub")
 fp=$(python3 -c 'import base64, hashlib, sys; print("SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(sys.argv[1])).digest()).decode().rstrip("="))' "$key" 2>/dev/null || echo invalid)
@@ -1037,25 +899,34 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-  # ---------------------------------------------------------- earlier versions
-  # Units of earlier versions (LEGACY_UNITS) are stopped and deleted if this installer wrote them; a unit of the same name that is not ours (your own node_exporter.service)
-  # is left exactly as it is. Then there is one node_exporter of ours, on 127.0.0.1:19100.
   systemctl daemon-reload
-  REMOVED="" KEPT=""
-  remove_units $LEGACY_UNITS
-  for f in $LEGACY_BIN; do rm -f "$ROOT/bin/$f"; done
-  systemctl daemon-reload
-  [ -z "$REMOVED" ] || log "replaced units of an earlier version: $(echo $REMOVED | sed "s|$UNIT_DIR/||g")"
-  printf '%s' "$KEPT" | awk 'NF {print "kernelis: left alone: " $0}' >&2
+
+  # the systemd files this install wrote, with their sha256: host_security reports a change of one of them
+  # only when it is not what this install wrote (an update rewriting its own units is not someone changing them)
+  ( cd "$UNIT_DIR" && sha256sum kernelis-*.service kernelis-*.timer kernelis.slice 2>/dev/null ) \
+    >"$VAR/state/own-files.sha256.new" || true
+  mv -f "$VAR/state/own-files.sha256.new" "$VAR/state/own-files.sha256"
 
   log "agent limits (kernelis.slice): memory ${agent_mem_mb}M of ${mem_mb}M, CPU ${agent_cpu}% (${cpus} CPUs); scans ${scan_mem_mb}M, collectors ${col_mem_mb}M, vmagent ${vma_mem_mb}M"
   systemctl enable --quiet kernelis-node-exporter.service kernelis-vmagent.service kernelis-collectors.timer kernelis-vmagent-buffer.timer
   systemctl restart kernelis-node-exporter.service kernelis-vmagent.service
   systemctl start kernelis-collectors.timer kernelis-vmagent-buffer.timer
+  if [ -z "$NO_SECURITY" ] && [ -z "$NO_CONTAINERS" ]; then
+    systemctl enable --quiet kernelis-connwatch.service
+    systemctl restart kernelis-connwatch.service   # new code after an update
+  else
+    systemctl disable --now kernelis-connwatch.service 2>/dev/null || true
+  fi
   if [ -z "$NO_SECURITY" ]; then
     systemctl enable --quiet kernelis-vulns.timer
     systemctl start kernelis-vulns.timer
-    systemctl start --no-block kernelis-vulns.service   # first check now, in the background
+    # the first check 10 minutes from now: not while this install waits for the first push (on a
+    # small server a scan next to the first start of everything else slowed it all)
+    systemctl stop kernelis-vulns-first.timer 2>/dev/null || true
+    systemctl reset-failed kernelis-vulns-first.timer kernelis-vulns-first.service 2>/dev/null || true
+    systemd-run --quiet --unit=kernelis-vulns-first --on-active=10min --timer-property=AccuracySec=1min \
+      /bin/systemctl start --no-block kernelis-vulns.service 2>/dev/null \
+      || systemctl start --no-block kernelis-vulns.service
   else
     systemctl disable --now kernelis-vulns.timer 2>/dev/null || true
   fi
@@ -1065,24 +936,13 @@ EOF
   else
     systemctl disable --now kernelis-update.timer 2>/dev/null || true
   fi
-  if [ -n "$api" ]; then
-    systemctl enable --quiet kernelis-beyla.service
-    systemctl reset-failed kernelis-beyla.service 2>/dev/null || true # a re-install retries a Beyla that was given up
-    systemctl restart kernelis-beyla.service || log "warning: Beyla did not start (journalctl -u kernelis-beyla)"
-    systemctl enable --quiet kernelis-beyla-retry.timer
-    systemctl start kernelis-beyla-retry.timer
-    log "API statistics (eBPF): ports $(echo $api_auto $api_named)"
-  fi
   write_manifest
   /usr/bin/python3 "$ROOT/farsight/run.py" -c "$ETC/farsight.json" || log "warning: first collector run failed (see above)"
-  rm -f "$VAR/textfile/$LEGACY_PROM"*.prom
-  # run by hand, not by an updater: the links a move left behind can go now (if no update is running)
-  [ -n "$AUTO" ] || "$ROOT/bin/kernelis-update" --cleanup || true
 
   # ---------------------------------------------------------- check
   log "waiting for the first push to $INGEST ..."
   local i ok=""
-  for i in $(seq 1 12); do
+  for i in $(seq 1 24); do
     sleep 5
     if curl -s "http://127.0.0.1:$VMAGENT_PORT/metrics" | grep -Eq '^vmagent_remotewrite_requests_total\{.*status_code="2[0-9X][0-9X]".*\} [1-9]'; then
       ok=1; break
@@ -1100,40 +960,81 @@ EOF
     fi
     log "what it sends: sudo kernelis-preview   remove it: ... | sudo bash -s -- --uninstall"
   else
-    log "warning: no successful push yet. Check: sudo journalctl -t kernelis-vmagent -n 50"
-    log "  (401 = wrong token; timeout = the platform's port 443 not open to this server)"
-    exit 2
+    local rc=0
+    push_check || rc=$?
+    [ "$rc" = 0 ] || exit 2
   fi
+}
+
+# No successful push after 2 minutes: find out why and say it (exit 1 = a problem to fix).
+push_check() {
+  local metrics node platform mem="" S=/sys/fs/cgroup/kernelis.slice
+  metrics=$(curl -s --max-time 5 "http://127.0.0.1:$VMAGENT_PORT/metrics" || true)
+  node=$(curl -s --max-time 10 -o /dev/null -w "%{http_code} %{time_total}" "http://127.0.0.1:$NODE_EXPORTER_PORT/metrics" || true)
+  platform=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" -X POST "$INGEST" || true)
+  if [ -r "$S/memory.current" ]; then
+    mem="$(( $(cat "$S/memory.current") / 1048576 )) of $(( $(cat "$S/memory.max" 2>/dev/null || echo 0) / 1048576 )) MB, shmem $(( $(awk '$1 == "shmem" {print $2}' "$S/memory.stat" 2>/dev/null || echo 0) / 1048576 )) MB"
+  fi
+  push_verdict "$metrics" "$node" "$platform" "$mem"
+}
+
+# push_verdict METRICS NODE("code seconds") PLATFORM_CODE MEMORY_TEXT: prints the finding, returns 1
+# when something must be fixed, 0 when nothing is wrong (just slow).
+push_verdict() {
+  local metrics=$1 node=$2 platform=$3 mem=$4 refused other
+  refused=$(printf '%s\n' "$metrics" | awk '/^vmagent_remotewrite_requests_total\{.*status_code="40[13]"/ {n += $NF} END {print n + 0}')
+  other=$(printf '%s\n' "$metrics" | awk '/^vmagent_remotewrite_requests_total\{/ && !/status_code="(2..|2XX|40[13])"/ && $NF > 0 {match($0, /status_code="[^"]*"/); print substr($0, RSTART + 13, RLENGTH - 14); exit}')
+  if [ -z "$metrics" ]; then
+    log "error: vmagent does not answer on 127.0.0.1:$VMAGENT_PORT: systemctl status kernelis-vmagent; journalctl -t kernelis-vmagent -n 50"
+    return 1
+  fi
+  if [ "$refused" -gt 0 ]; then
+    log "error: the platform refused the token ($refused times 401/403): --token is not this platform's ingest token."
+    log "  re-run with the right one: read -s T; curl -fsSL <platform>/install.sh | sudo bash -s -- --token \"\$T\""
+    return 1
+  fi
+  case "$platform" in
+    000|"")
+      log "error: cannot reach the platform ($INGEST): DNS, a route out, or its port 443 closed to this server's address"
+      return 1 ;;
+  esac
+  case "$node" in
+    200\ *) ;;
+    *)
+      log "error: node_exporter does not answer on 127.0.0.1:$NODE_EXPORTER_PORT (${node:-no answer}) in 10 s; agent memory: ${mem:-unknown}"
+      log "  journalctl -u kernelis-node-exporter -n 30; a full agent memory slows everything in it"
+      return 1 ;;
+  esac
+  if [ -n "$other" ]; then
+    log "error: the platform answers the pushes with $other: its ingest gateway / metrics storage is failing (a platform problem, not this server)"
+    return 1
+  fi
+  log "installed; no push confirmed yet, but nothing is wrong: the platform is reachable, the token is not refused, node_exporter answers"
+  log "  in a few minutes: curl -s http://127.0.0.1:$VMAGENT_PORT/metrics | grep 'remotewrite_requests_total.*2XX'"
+  return 0
 }
 
 # ---------------------------------------------------------------------------- helpers
 # (they use main's local variables: bash functions see their caller's locals)
 
 # Resource ceilings for this host. One cgroup envelope (kernelis.slice) for every agent unit.
-# Memory: 15% of RAM (256 MB .. 3 GB) for all units together; Beyla up to half of it (300 MB .. 1.5 GB).
-# Its eBPF maps count against it but not in its RSS: on a busy 16 GB host 400 MB was too little
-# (killed by its own limit at ~140 MB RSS, three times, then given up). CPU: a quarter of the machine (25% per core).
-# The scans (Trivy): what Beyla leaves of the envelope, at least half of it; near the limit Go's
-# garbage collector works harder (GOMEMLIMIT) and the kernel slows it (MemoryHigh) before a kill.
+# Memory: 15% of RAM (256 MB .. 3 GB) for all units together. CPU: a quarter of the machine (25% per core).
+# The scans (Trivy): the envelope less 160 MB kept for node_exporter and vmagent, so a scan that
+# fills its share slows or fails alone and the metrics keep flowing; near its limit Go's garbage
+# collector works harder (GOMEMLIMIT) and the kernel slows it (MemoryHigh) before a kill. The
+# slice itself has no MemoryHigh (it would slow node_exporter and vmagent too).
 # The always-on units get their own ceilings too, so one of them misbehaving (a log flood, a
 # platform outage, a host with thousands of containers) slows only itself:
 #   collectors (python, every minute) and vmagent: a quarter of the envelope each (at least 192 / 256 MB)
 #   node_exporter: 200 MB; update: 512 MB; none above the envelope; CPU at most half a core each
-limits() {  # [beyla?]
+limits() {
   local v
   mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 1024)
   mem_mb=${mem_mb:-1024}
   agent_mem_mb=$(( mem_mb * 15 / 100 ))
   [ "$agent_mem_mb" -lt 256 ] && agent_mem_mb=256
   [ "$agent_mem_mb" -gt 3072 ] && agent_mem_mb=3072
-  agent_mem_high_mb=$(( agent_mem_mb * 85 / 100 ))
-  beyla_mem_mb=$(( agent_mem_mb / 2 ))
-  [ "$beyla_mem_mb" -gt 1536 ] && beyla_mem_mb=1536
-  [ "$beyla_mem_mb" -lt 300 ] && beyla_mem_mb=300
-  [ "$beyla_mem_mb" -gt "$agent_mem_mb" ] && beyla_mem_mb=$agent_mem_mb # tiny hosts: never above the whole envelope
-  [ -n "${1:-}" ] || beyla_mem_mb=0 # no Beyla: the scans may use the whole envelope
-  scan_mem_mb=$(( agent_mem_mb - beyla_mem_mb ))
-  [ "$scan_mem_mb" -lt $(( agent_mem_mb / 2 )) ] && scan_mem_mb=$(( agent_mem_mb / 2 ))
+  scan_mem_mb=$(( agent_mem_mb - 160 )); [ "$scan_mem_mb" -lt 128 ] && scan_mem_mb=128
   scan_mem_high_mb=$(( scan_mem_mb * 85 / 100 ))
   scan_go_mb=$(( scan_mem_mb * 70 / 100 ))
   cpus=$(nproc 2>/dev/null || echo 1)
@@ -1150,14 +1051,24 @@ limits() {  # [beyla?]
   return 0
 }
 
-# farsight.json, the collectors' settings: VAR ETC ASSET_ID AGENT_VERSION TRIVY LEGACY_LAYOUT
+# install.conf written before the server grouping was renamed says PROJECT=: an agent that updates
+# itself (or a re-run) rewrites it once to GROUP=, so nothing reads PROJECT afterwards. A ROLE= line
+# (the server role, since removed) is dropped.
+migrate_conf() {
+  [ -w "$1" ] || return 0
+  grep -q '^ROLE=' "$1" 2>/dev/null && sed -i '/^ROLE=/d' "$1"
+  grep -q '^PROJECT=' "$1" 2>/dev/null && ! grep -q '^GROUP=' "$1" 2>/dev/null || return 0
+  sed -i 's/^PROJECT=/GROUP=/' "$1"
+}
+
+# farsight.json, the collectors' settings: VAR ETC ASSET_ID AGENT_VERSION TRIVY
 farsight_json() {
-  python3 - "$1" "$SSH_ALLOW" "$BACKUPS" "$HTTP_LOGS" "$LOG_FILES" "$NO_LOGS" "$INGEST" "$2" "$3" "$4" "$PROJECT" "$ROLE" "$ENV" "$NAME" "$APPS" "$PROBE" "$NO_SECURITY" "$5" "$SCAN_PATHS" "$ROOT" \
-    "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP" "$6" <<'PY'
+  python3 - "$1" "$SSH_ALLOW" "$BACKUPS" "$HTTP_LOGS" "$LOG_FILES" "$NO_LOGS" "$INGEST" "$2" "$3" "$4" "$GROUP" "$ENV" "$NAME" "$APPS" "$PROBE" "$NO_SECURITY" "$5" "$SCAN_PATHS" "$ROOT" \
+    "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP" "${SCAN_IMAGES:-}" "${govulncheck:-}" <<'PY'
 import json, re, sys
 var, allow, backups, http_logs, log_files, no_logs, ingest, etc, asset_id, agent_version = sys.argv[1:11]
-project, role, env, name, apps, probe, no_security, trivy, scan_paths, root = sys.argv[11:21]
-no_ssh, no_containers, no_http, legacy_layout = sys.argv[21:25]
+group, env, name, apps, probe, no_security, trivy, scan_paths, root = sys.argv[11:20]
+no_ssh, no_containers, no_http, scan_images, go_symbols = sys.argv[20:25]
 logs = [dict(zip(("app", "path"), x.split("=", 1))) for x in filter(None, http_logs.split("|"))]
 local = []
 for item in filter(None, backups.split("|")):
@@ -1166,7 +1077,7 @@ for item in filter(None, backups.split("|")):
 print(json.dumps({
     "agent_version": agent_version,
     # self-reported inventory (servers outside the clouds the platform reads); cloud tags win
-    "asset": {"project": project, "role": role, "env": env, "name": name, "app": apps, "probe": probe},
+    "asset": {"group": group, "env": env, "name": name, "app": apps, "probe": probe},
     "textfile_dir": var + "/textfile",
     "state_dir": var + "/state",
     "git": {"enabled": True, "from_processes": True,
@@ -1189,7 +1100,11 @@ print(json.dumps({
              "docker": not no_containers, "auth": not no_ssh},
     # listening ports, suspicious processes, security files (every minute); security updates
     # (vulns: every 6 hours, kernelis-vulns.timer)
-    "security": {"enabled": not no_security},
+    # connections (service map: who is connected to whom, counted from the TCP tables of the host and
+    # its containers; no payload): off with --no-containers (so also with --profile minimal)
+    "security": {"enabled": not no_security, "connections": not no_containers,
+                 # where kernelis-connwatch.service writes: the state directory of this install
+                 "connwatch_file": var + "/state/connwatch.json"},
     # Docker containers: state, health, restarts, CPU / memory (read-only Docker API; nothing without Docker)
     "docker": {"enabled": not no_containers},
     # top processes by CPU / memory / disk (from /proc), and the agent's own services
@@ -1202,9 +1117,12 @@ print(json.dumps({
               "git_state": var + "/state/git_version.json",
               "ship_url": re.sub(r"/api/v1/write$", "/insert/jsonline", ingest), "asset_id": asset_id,
               "paths": [p for p in scan_paths.split("|") if p], "agent_root": root,
-              "images": not no_containers},
-    # still in the directories of the agent's earlier name (could not be moved): reported, see install.sh
-    "legacy_layout": bool(legacy_layout),
+              # running containers' images: only with --scan-images (memory-hungry on the server)
+              "images": bool(scan_images) and not no_containers,
+              # Go programs: is the vulnerable function in the program? only with --govulncheck (gosymbols.py);
+              # function names go to the platform's govulncheck service, the database stays there
+              "govulncheck": {"enabled": bool(go_symbols) and bool(trivy), "binary": root + "/bin/govulncheck",
+                              "url": re.sub(r"/api/v1/write$", "/govulncheck", ingest)}},
 }, indent=2))
 PY
 }
@@ -1237,72 +1155,6 @@ write_manifest() {
   mv -f "$ETC/manifest.new" "$ETC/manifest"
 }
 
-# ------------------------------------------------------------------ an install under the earlier name
-# What to do with an install made under the agent's earlier name (LEGACY_* paths). Prints
-#   new        none there (or already moved, or the kernelis directories exist): use the kernelis ones
-#   migrate    there, and each of its directories can be renamed to the kernelis one: an atomic rename
-#              on the same filesystem, nothing in the way, not a mount point or a link
-#   keep WHY   there, but not safely movable: it stays where it is, under its old names
-layout_decision() {
-  local o n po pn
-  if [ -e "$ETC_DIR" ] || [ -L "$LEGACY_ETC" ] || { [ ! -f "$LEGACY_ETC/install.conf" ] && [ ! -x "$LEGACY_ROOT/bin/vmagent" ]; }; then
-    echo new; return
-  fi
-  for o in "$LEGACY_ROOT=$ROOT_DIR" "$LEGACY_ETC=$ETC_DIR" "$LEGACY_VAR=$VAR_DIR"; do
-    n=${o#*=} o=${o%%=*}
-    [ -e "$o" ] || [ -L "$o" ] || continue
-    if [ -L "$o" ]; then echo "keep $o is a symbolic link"; return; fi
-    if [ ! -d "$o" ]; then echo "keep $o is not a directory"; return; fi
-    if [ -e "$n" ] || [ -L "$n" ]; then echo "keep $n already exists"; return; fi
-    po=$(stat -c %d "$(dirname "$o")" 2>/dev/null || true) pn=$(stat -c %d "$(dirname "$n")" 2>/dev/null || true)
-    if [ -z "$po" ] || [ -z "$pn" ]; then echo "keep cannot check the filesystems of $o and $n"; return; fi
-    if [ "$(stat -c %d "$o")" != "$po" ]; then echo "keep $o is a mount point"; return; fi
-    if [ "$po" != "$pn" ]; then echo "keep $o and $n are on different filesystems"; return; fi
-  done
-  echo migrate
-}
-
-compat_link() { ln -s "$1" "$2"; }  # NEW OLD: the old path keeps working (for the updater running this)
-
-# Rename the earlier directories to the kernelis ones, a link left at each old path, and list the
-# links in $VAR_DIR/state/legacy-cleanup for kernelis-update. All or nothing: a failure puts back
-# what was moved and returns 1. Settings, token, vmagent's buffer and the collectors' state move along.
-migrate_layout() {
-  local o n done_="" m
-  for o in "$LEGACY_ROOT=$ROOT_DIR" "$LEGACY_ETC=$ETC_DIR" "$LEGACY_VAR=$VAR_DIR"; do
-    n=${o#*=} o=${o%%=*}
-    [ -d "$o" ] || continue
-    if mv "$o" "$n" 2>/dev/null; then
-      if compat_link "$n" "$o"; then done_="$o=$n $done_"; continue; fi
-      mv "$n" "$o" 2>/dev/null || true
-    fi
-    for m in $done_; do rm -f "${m%%=*}" && mv "${m#*=}" "${m%%=*}"; done
-    return 1
-  done
-  mkdir -p "$VAR_DIR/state"
-  for m in $done_; do echo "link ${m%%=*} ${m#*=}"; done >>"$VAR_DIR/state/legacy-cleanup"
-  # --uninstall finds the new directories by themselves; entries for the old paths would point at the links
-  if [ -f "$ETC_DIR/manifest" ]; then
-    grep -vxF -e "dir $LEGACY_ROOT" -e "dir $LEGACY_ETC" -e "dir $LEGACY_VAR" -e "user $LEGACY_USER" "$ETC_DIR/manifest" >"$ETC_DIR/manifest.new" || true
-    mv -f "$ETC_DIR/manifest.new" "$ETC_DIR/manifest"
-  fi
-  return 0
-}
-
-# A moved install's files, owned by the earlier user, to the agent's user (main: FILE_USER -> AGENT_USER).
-# The earlier user, if this installer made it (a system user without a login shell), is removed by
-# kernelis-update once nothing runs as it (vmagent restarts with the new user right after this).
-switch_user() {
-  find "$ROOT" "$ETC" "$VAR" -xdev -user "$FILE_USER" -exec chown -h "$AGENT_USER" {} + \
-    || log "warning: some files of user $FILE_USER could not be given to $AGENT_USER"
-  find "$ROOT" "$ETC" "$VAR" -xdev -group "$FILE_USER" -exec chgrp -h "$AGENT_USER" {} + \
-    || log "warning: some files of group $FILE_USER could not be given to $AGENT_USER"
-  log "files of user $FILE_USER now belong to $AGENT_USER"
-  case "$(getent passwd "$FILE_USER" | cut -d: -f7)" in */nologin|*/false) ;; *) return 0 ;; esac
-  [ "$(id -u "$FILE_USER")" -lt 1000 ] || return 0
-  grep -qsx "user $FILE_USER" "$VAR/state/legacy-cleanup" || echo "user $FILE_USER" >>"$VAR/state/legacy-cleanup"
-}
-
 # release.pub in the form this version writes (RELEASE_ID, RELEASE_NS) if it holds the pinned key:
 # only the names in front of the key change, so what is trusted stays exactly the same.
 normalize_release_pub() {  # FILE
@@ -1314,21 +1166,21 @@ normalize_release_pub() {  # FILE
   printf '%s\n' "$line" >"$1.new" && chmod 0644 "$1.new" && mv -f "$1.new" "$1"
 }
 
-# Was this unit file written by this installer (any version)? Ours say Kernelis (or LEGACY_DESC,
-# the oldest versions) in Description, or start a program from our directories; a timer is ours when
-# the service it starts is. Anything else (your own node_exporter.service) is never touched.
+# Was this unit file written by this installer (any version)? Ours say Kernelis in Description, or
+# start a program from our directories; a timer is ours when the service it starts is. Anything else
+# (your own node_exporter.service) is never touched.
 unit_is_ours() {
   local f=$1
   [ -f "$f" ] || return 1
-  grep -qE "^Description=.*(Kernelis|$LEGACY_DESC)" "$f" && return 0
-  grep -qE "^ExecStart=.*($ROOT_DIR/|$LEGACY_ROOT/)" "$f" && return 0
+  grep -qE "^Description=.*Kernelis" "$f" && return 0
+  grep -qE "^ExecStart=.*$ROOT_DIR/" "$f" && return 0
   case "$f" in *.timer) unit_is_ours "${f%.timer}.service" && return 0 ;; esac
   return 1
 }
 
 # Stop, disable and delete each of these units that is ours; note the others in $KEPT.
 # A slice is never stopped (that would stop what runs in it, e.g. the update running this script),
-# nor the unit this script itself runs in (an upgrade started by an earlier updater): both are only
+# nor the unit this script itself runs in (an upgrade started by kernelis-update): both are only
 # disabled and deleted; systemd lets them finish.
 remove_units() {
   local u f self
@@ -1353,26 +1205,23 @@ remove_units() {
 do_uninstall() {
   local MANIFEST="" REMOVED="" KEPT="" m units="" d u l t ours
   local manifests=""
-  for m in "$ETC_DIR/manifest" "$LEGACY_ETC/manifest"; do
+  for m in "$ETC_DIR/manifest"; do
     [ -r "$m" ] || continue
     manifests="$manifests $m"
     units="$units $(awk '$1 == "unit" {print $2}' "$m")"
   done
-  # timers, then services, then the slice; known names of this and earlier versions, plus the manifest's
-  units=$(printf '%s\n' $UNITS $LEGACY_UNITS $units | awk 'NF && !seen[$0]++')
+  # timers, then services, then the slice; the known names plus the manifest's
+  units=$(printf '%s\n' $UNITS $units | awk 'NF && !seen[$0]++')
   # shellcheck disable=SC2046
   remove_units $(printf '%s\n' "$units" | grep '\.timer$') $(printf '%s\n' "$units" | grep '\.service$') $(printf '%s\n' "$units" | grep '\.slice$')
+  systemctl stop kernelis-vulns-first.timer kernelis-vulns-first.service 2>/dev/null || true # the first check, if still waiting (a transient unit)
   systemctl daemon-reload
   for l in /usr/local/bin/kernelis-update /usr/local/bin/kernelis-preview; do
     [ -L "$l" ] || continue
     t=$(readlink "$l")
-    case "$t" in "$ROOT_DIR"/*|"$LEGACY_ROOT"/*) rm -f "$l"; REMOVED+="$l"$'\n' ;; *) KEPT+="$l (points to $t)"$'\n' ;; esac
+    case "$t" in "$ROOT_DIR"/*) rm -f "$l"; REMOVED+="$l"$'\n' ;; *) KEPT+="$l (points to $t)"$'\n' ;; esac
   done
-  # links an install moved from the earlier directories left at the old paths (until kernelis-update removed them)
-  for d in "$LEGACY_ROOT=$ROOT_DIR" "$LEGACY_ETC=$ETC_DIR" "$LEGACY_VAR=$VAR_DIR"; do
-    if [ -L "${d%%=*}" ] && [ "$(readlink "${d%%=*}")" = "${d#*=}" ]; then rm -f "${d%%=*}"; REMOVED+="${d%%=*} (link)"$'\n'; fi
-  done
-  for d in "$ROOT_DIR" "$ETC_DIR" "$VAR_DIR" "$LEGACY_ROOT" "$LEGACY_ETC" "$LEGACY_VAR"; do
+  for d in "$ROOT_DIR" "$ETC_DIR" "$VAR_DIR"; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     ours=""
     # shellcheck disable=SC2086
@@ -1382,7 +1231,7 @@ do_uninstall() {
     done
     if [ -n "$ours" ]; then rm -rf "$d"; REMOVED+="$d/"$'\n'; else KEPT+="$d (does not look like Kernelis's)"$'\n'; fi
   done
-  for u in "$USER_NAME" "$LEGACY_USER"; do
+  for u in "$USER_NAME"; do
     id "$u" >/dev/null 2>&1 || continue
     ours=""
     # shellcheck disable=SC2086
@@ -1438,7 +1287,7 @@ signed_release() {
 # ------------------------------------------------------------------ preflight
 # Checks before anything is changed: one line each; returns 1 if the install must not go on.
 preflight() {
-  local fail=0 x u f port st free_mb d downloads="" ours_old="" foreign_old=""
+  local fail=0 x u f port st free_mb d downloads=""
   pf() { printf '  %-5s %s\n' "$1" "$2" >&2; [ "$1" != FAIL ] || fail=1; }
   log "preflight checks (nothing has been changed):"
   [ "$(uname -s)" = Linux ] || pf FAIL "not Linux ($(uname -s))"
@@ -1457,10 +1306,10 @@ preflight() {
   if command -v curl >/dev/null; then pf ok "curl"; else pf FAIL "curl is required"; fi
   if [ "${mem_mb:-0}" -ge 1024 ]; then pf ok "memory: $mem_mb MB; the agent may use at most $agent_mem_mb MB of it"
   else pf warn "memory: $mem_mb MB; the agent's ceiling is $agent_mem_mb MB (its minimum)"; fi
-  "$CUR_ROOT/bin/node_exporter" --version 2>&1 | grep -q "version $NODE_EXPORTER_VERSION " || downloads="$downloads node_exporter"
-  "$CUR_ROOT/bin/vmagent" -version 2>&1 | grep -q -- "-$VM_VERSION-" || downloads="$downloads vmagent"
-  [ -z "$trivy" ] || [ "$(cat "$CUR_ROOT/bin/.trivy-version" 2>/dev/null)" = "$TRIVY_VERSION" ] || downloads="$downloads trivy"
-  [ -z "$want_api" ] || [ "$(cat "$CUR_ROOT/bin/.beyla-version" 2>/dev/null)" = "$BEYLA_VERSION" ] || downloads="$downloads beyla"
+  "$ROOT/bin/node_exporter" --version 2>&1 | grep -q "version $NODE_EXPORTER_VERSION " || downloads="$downloads node_exporter"
+  "$ROOT/bin/vmagent" -version 2>&1 | grep -q -- "-$VM_VERSION-" || downloads="$downloads vmagent"
+  [ -z "$trivy" ] || [ "$(cat "$ROOT/bin/.trivy-version" 2>/dev/null)" = "$TRIVY_VERSION" ] || downloads="$downloads trivy"
+  [ -z "$govulncheck" ] || [ "$(cat "$ROOT/bin/.govulncheck-version" 2>/dev/null)" = "$GOVULNCHECK_VERSION" ] || downloads="$downloads govulncheck"
   # programs to download: ~300 MB at most (archives in /tmp, programs in /opt); an upgrade without downloads: little
   local need=50
   [ -z "$downloads" ] || need=300
@@ -1471,7 +1320,7 @@ preflight() {
     else pf ok "disk: $d has $free_mb MB free"; fi
   done
   # ports
-  for port in $NODE_EXPORTER_PORT $VMAGENT_PORT ${want_api:+$BEYLA_PORT}; do
+  for port in $NODE_EXPORTER_PORT $VMAGENT_PORT; do
     st=$(port_owner "$port")
     case "$st" in
       free) pf ok "port 127.0.0.1:$port is free" ;;
@@ -1486,17 +1335,6 @@ preflight() {
   while read -r x; do
     [ -n "$x" ] && pf info "found $x: not Kernelis's, left alone (not stopped, changed or removed)"
   done < <(foreign_monitoring)
-  for u in $LEGACY_UNITS; do
-    f=$UNIT_DIR/$u
-    [ -f "$f" ] || continue
-    if unit_is_ours "$f"; then ours_old="$ours_old $u"; else foreign_old="$foreign_old $u"; fi
-  done
-  [ -z "$ours_old" ] || pf info "units of an earlier Kernelis version, replaced by kernelis-* ones:$ours_old"
-  [ -z "$foreign_old" ] || pf info "not installed by Kernelis, left alone:$foreign_old"
-  case "$LAYOUT" in
-    migrate) pf info "existing install in $LEGACY_ROOT, $LEGACY_ETC, $LEGACY_VAR (user $LEGACY_USER): moved to $ROOT, $ETC, $VAR (user $AGENT_USER); settings, token, buffer and state kept" ;;
-    keep*) pf info "existing install: keeps its directories $ROOT, $ETC, $VAR and user $AGENT_USER (not moved: ${LAYOUT#keep })" ;;
-  esac
   # outbound
   if [ -n "$INGEST" ]; then
     if reach "$INGEST"; then pf ok "platform reachable: ${INGEST%/api/v1/write}"
@@ -1539,9 +1377,42 @@ port_owner() {
   exe=$(proc_exe "$pid")
   case "$exe" in
     "") echo unknown ;;
-    "$ROOT_DIR"/*|"$LEGACY_ROOT"/*) echo "ours $exe" ;;
+    "$ROOT_DIR"/*) echo "ours $exe" ;;
     *) echo "foreign $exe (pid $pid)" ;;
   esac
+}
+
+# pick_port WANT BASE AVOID: WANT if nothing else uses it (or it is ours: from the last run), else
+# the first free one from BASE on; never AVOID (the agent's other port). Prints the port; fails
+# when none of 21 is free. Not root: a port in use by a process that cannot be seen is tried anyway.
+pick_port() {
+  local want=$1 base=$2 avoid=$3 p i owner
+  for i in $(seq 0 20); do
+    if [ "$i" = 0 ]; then p=$want; else p=$(( base + i - 1 )); fi
+    [ "$p" = "$avoid" ] && continue
+    [ "$i" != 0 ] && [ "$p" = "$want" ] && continue
+    owner=$(port_owner "$p") || owner=unknown
+    case "$owner" in
+      free|ours*) echo "$p"; return 0 ;;
+      unknown) if [ "$(id -u)" != 0 ]; then echo "$p"; return 0; fi
+               log "port 127.0.0.1:$p is in use by a program that could not be identified: not using it" ;;
+      *) log "port 127.0.0.1:$p is used by ${owner#foreign }: not using it" ;;
+    esac
+  done
+  return 1
+}
+
+# The agent's two local ports (NODE_EXPORTER_PORT, VMAGENT_PORT): the ones kept in install.conf or
+# the defaults, moved to the next free port when another program uses them. If none is found they
+# stay as they are and the preflight reports the port as in use.
+choose_ports() {
+  local n v
+  n=$(pick_port "$NODE_EXPORTER_PORT" 19100 "") || n=$NODE_EXPORTER_PORT
+  v=$(pick_port "$VMAGENT_PORT" 18429 "$n") || v=$VMAGENT_PORT
+  if [ "$n" != "$NODE_EXPORTER_PORT" ] || [ "$v" != "$VMAGENT_PORT" ]; then
+    NODE_EXPORTER_PORT=$n VMAGENT_PORT=$v
+    log "local ports: node_exporter 127.0.0.1:$NODE_EXPORTER_PORT, vmagent 127.0.0.1:$VMAGENT_PORT"
+  fi
 }
 
 proc_exe() {  # PID -> program path (the link needs root for other users' processes; argv[0] does not)
@@ -1561,7 +1432,7 @@ foreign_monitoring() {
       *) continue ;;
     esac
     exe=$(proc_exe "${p#/proc/}")
-    case "$exe" in "$ROOT_DIR"/*|"$LEGACY_ROOT"/*) continue ;; esac
+    case "$exe" in "$ROOT_DIR"/*) continue ;; esac
     echo "$comm (pid ${p#/proc/}${exe:+, $exe})"
   done | head -n 10
 }
@@ -1575,12 +1446,13 @@ reach() {  # URL: did an HTTP(S) answer come back (any status)?
 # ------------------------------------------------------------------ --plan
 show_plan() {
   onoff() { if [ -n "$1" ]; then echo on; else echo "off${2:+ ($2)}"; fi; }
-  local sec_on="" upd_on="" logs_on="" ssh_on="" ctr_on="" http_on="" prof
+  local sec_on="" upd_on="" logs_on="" ssh_on="" ctr_on="" conn_on="" http_on="" prof
   [ -n "$NO_SECURITY" ] || sec_on=1
   [ -n "$NO_AUTO_UPDATE" ] || upd_on=1
   [ -n "$NO_LOGS" ] || logs_on=1
   [ -n "$NO_SSH" ] || ssh_on=1
   [ -n "$NO_CONTAINERS" ] || ctr_on=1
+  [ -n "$sec_on" ] && [ -n "$ctr_on" ] && conn_on=1
   [ -n "$NO_HTTP" ] || http_on=1
   # the profile, and whether the switches still are what it sets
   prof=${PROFILE:-recommended}
@@ -1590,14 +1462,13 @@ show_plan() {
   esac
   local b="node_exporter $NODE_EXPORTER_VERSION, vmagent $VM_VERSION"
   [ -n "$trivy" ] && b="$b, trivy $TRIVY_VERSION"
-  [ -n "$want_api" ] && b="$b, beyla $BEYLA_VERSION"
   cat <<EOF
 Kernelis installation plan (nothing has been changed; this run is read-only)
 
 Platform        ${URL:-(none given: --url)}
 Metrics to      ${INGEST:-(none given)}
 Asset id        ${ASSET_ID:-detected at install: the cloud instance id, else the hostname plus 4 random digits}
-Settings        $( if [ -n "$conf_read" ]; then echo "existing install: $CUR_ETC/install.conf, with the options given here on top"; elif [ -e "$CUR_ETC/install.conf" ]; then echo "existing install ($CUR_ETC/install.conf; readable by root only: the plan shows defaults + options given)"; else echo "new install"; fi )$( [ "$LAYOUT" = migrate ] && printf '\n                moved from %s, %s, %s (user %s): settings, token, buffer and state kept' "$LEGACY_ROOT" "$LEGACY_ETC" "$LEGACY_VAR" "$LEGACY_USER" )
+Settings        $( if [ -n "$conf_read" ]; then echo "existing install: $ETC/install.conf, with the options given here on top"; elif [ -e "$ETC/install.conf" ]; then echo "existing install ($ETC/install.conf; readable by root only: the plan shows defaults + options given)"; else echo "new install"; fi )
 Profile         $prof (--profile minimal | recommended)
 
 Directories and files
@@ -1607,7 +1478,7 @@ Directories and files
       the collectors (python3, standard library only), $(echo $COLLECTORS | wc -w) files
   $ETC
       install.conf (settings, root only), ingest-token (0600), vmagent.yml, farsight.json, release.pub
-      (release key), manifest (what --uninstall removes)$( [ -n "$want_api" ] && echo ", beyla.yml" )
+      (release key), manifest (what --uninstall removes)
   $VAR
       textfile/ (metrics files), state/ (log positions, known SSH sources), vmagent/ (buffer while the
       platform is unreachable: on disk only with 22 GB free, at most ~1 GB)$( [ -n "$trivy" ] && echo ", trivy-cache/" )
@@ -1623,11 +1494,11 @@ systemd units (/etc/systemd/system), all inside kernelis.slice
   kernelis-collectors.timer           on (every minute)
   kernelis-vulns.timer                $(onoff "$sec_on" --no-security) (every 6 hours; Trivy once a day: $(onoff "$trivy" "--no-trivy / --no-security"))
   kernelis-update.timer               $(onoff "$upd_on" --no-auto-update) (once a day)
-  kernelis-beyla.service (+ retry)    $(onoff "$want_api" "only with --api")
+  kernelis-connwatch.service          $(onoff "$conn_on" "--no-containers / --no-security") (every 2 s: which process opened each connection)
 
 Local ports (127.0.0.1 only; nothing listens on a public address, nothing connects in)
   $NODE_EXPORTER_PORT   node_exporter
-  $VMAGENT_PORT   vmagent$( [ -n "$want_api" ] && printf '\n  %s   beyla (IPAddressDeny=any, localhost allowed)' "$BEYLA_PORT" )
+  $VMAGENT_PORT   vmagent
 
 Outbound connections (HTTPS, started by this server)
   ${INGEST:-<url>/api/v1/write}
@@ -1636,10 +1507,13 @@ Outbound connections (HTTPS, started by this server)
       error log samples and system log lines, secrets masked: $(onoff "$logs_on" --no-logs)
   ${URL:-<url>}/trivy
       package names and versions, once a day, for the vulnerability lookup: $(onoff "$trivy" "--no-trivy")
+  ${URL:-<url>}/govulncheck
+      Go programs with vulnerable modules: their module list and the names of the functions linked in (not of
+      the program's own code), once a day, to see if the vulnerable function is there: $(onoff "$govulncheck" "only with --govulncheck")
   ${URL:-<url>}/farsight/*
       signed release check, once a day: $(onoff "$upd_on" --no-auto-update)
   github.com
-      only while installing / upgrading: node_exporter, VictoriaMetrics, Trivy, Beyla archives (sha256 checked)
+      only while installing / upgrading: node_exporter, VictoriaMetrics, Trivy archives (sha256 checked)
   169.254.169.254, 100.100.100.200
       cloud metadata, at install only (instance id)
   127.0.0.1:9944 / 9933$( [ -n "$ctr_on" ] && echo ", /var/run/docker.sock" )
@@ -1653,19 +1527,20 @@ Collectors
   API requests    $(onoff "$http_on" --no-http) (from proxy access logs: nginx, Apache, Traefik, Caddy, HAProxy$( [ -n "$ctr_on" ] && echo ", also in containers" ))
   error logs      $(onoff "$logs_on" --no-logs)
   security        $(onoff "$sec_on" --no-security) (listening ports, firewall, suspicious processes, security files; every 6 h: security updates, OS support, reboot)
-  Trivy           $(onoff "$trivy" "--no-trivy") (app dependencies and running images, once a day)
-  Beyla (eBPF)    $(onoff "$want_api" "only with --api")
+  connections     $(onoff "$conn_on" "--no-containers / --no-security") (who connects to whom: counts per process / address / port from the TCP tables of the host and its containers, for the service map; no packets, no content)
+  Trivy           $(onoff "$trivy" "--no-trivy") (app dependencies and running programs once a day; images of running containers: $(onoff "$SCAN_IMAGES" "only with --scan-images");
+                  Go programs, is the vulnerable function in the program (govulncheck): $(onoff "$govulncheck" "only with --govulncheck"))
 
 Updates         $( if [ -n "$NO_AUTO_UPDATE" ]; then echo "off (--no-auto-update): re-run this script to upgrade"; else echo "once a day at a random time (18:00-22:00 UTC), only a release whose list of file sha256s is signed with
                 the release key $RELEASE_KEY_FP; the key is never on the platform"; fi )
 
 Resource ceilings on this host ($mem_mb MB RAM, $cpus CPUs; enforced by systemd)
-  all agent units   memory ${agent_mem_mb} MB (slowed from ${agent_mem_high_mb} MB), CPU ${agent_cpu}% (a quarter of the CPUs)
+  all agent units   memory ${agent_mem_mb} MB, CPU ${agent_cpu}% (a quarter of the CPUs)
   collectors        ${col_mem_mb} MB, CPU ${half_cpu}%, disk reads 20 MB/s
   vmagent           ${vma_mem_mb} MB, CPU ${half_cpu}%, disk writes 10 MB/s, resend after an outage at most 2 MB/s
   node_exporter     ${nx_mem_mb} MB, CPU 20%
   security scans    ${scan_mem_mb} MB, CPU ${scan_cpu}%, disk 20 MB/s each way, lowest priority
-  updates           ${upd_mem_mb} MB$( [ -n "$want_api" ] && printf '\n  beyla             %s MB, CPU 25%%, disk reads 5 MB/s' "$beyla_mem_mb" )
+  updates           ${upd_mem_mb} MB
 
 EOF
 }
@@ -1685,14 +1560,6 @@ preview_data() {
   farsight_json "$out/var" "$out" "${ASSET_ID:-(asset id)}" preview "$trivy" "" >"$out/farsight.json"
   python3 "$out/collectors/run.py" -c "$out/farsight.json" --preview "$out/run" ${full:+--full}
   log "collectors and output are in $out (delete it when done: rm -rf $out)"
-}
-
-# Ports apps listen on for the outside world (not loopback; not ssh, dns or exporters / our own agents).
-detect_app_ports() {
-  ss -Hltn 2>/dev/null | awk '{print $4}' \
-    | grep -vE '^(127\.|\[::1\]|\[::ffff:127\.)' \
-    | sed -E 's/.*:([0-9]+)$/\1/' \
-    | grep -vxE '22|53|19100|18429|19400|9100|8429|9400' | sort -un | tr '\n' ' '
 }
 
 fetch() {
@@ -1740,5 +1607,16 @@ EOF
 
 log() { echo "kernelis: $*" >&2; }
 die() { log "error: $*"; exit 1; }
+
+# clean_trivy_tmp DIR: remove DIR/trivy-* untouched for an hour (Trivy's temporary directories that
+# older agents left in /tmp; scans now use $VAR/tmp). Not while a Trivy runs.
+clean_trivy_tmp() {
+  local dir=$1 kb
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x trivy >/dev/null 2>&1; then return 0; fi
+  kb=$(find "$dir" -maxdepth 1 -name 'trivy-*' -mmin +60 -exec du -sk {} + 2>/dev/null | awk '{n += $1} END {print n + 0}')
+  [ "$kb" -gt 0 ] || return 0
+  find "$dir" -maxdepth 1 -name 'trivy-*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+  log "removed $(( kb / 1024 )) MB of old Trivy temporary files from $dir"
+}
 
 main "$@"

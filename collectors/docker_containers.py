@@ -9,11 +9,16 @@ secrets such as basic-auth hashes):
   group    Coolify project, else the docker compose project
   service  Coolify service / application name, else the compose service, else the container name
   source   coolify | compose | "" (plain docker run)
+Domains: of the reverse-proxy labels only the host names are read, nothing else of the label:
+  traefik.(http|tcp).routers.<r>.rule  the names inside Host(`...`) / HostSNI(`...`) (not with traefik.enable=false)
+  caddy, caddy_<n>                      the site addresses (scheme, port and path dropped)
 
 Metrics (label container = container name):
   axioryn_docker_up                                  1 the API answered, 0 socket there but no answer
   axioryn_container_info{container, id, image, group, service, source, env, restart_policy}
   axioryn_container_state{container, state}          running | exited | restarting | paused | created | dead
+  axioryn_container_port{container, proto, port, host_port}  published ports of running containers
+  axioryn_container_domain{container, domain, proxy}  a host name a reverse proxy sends to a running container (traefik | caddy)
   axioryn_container_health{container, health}        healthy | unhealthy | starting (only with a HEALTHCHECK)
   axioryn_container_restarts_total{container}        Docker's restart count for this container
   axioryn_container_exit_code{container}             last exit code (stopped containers)
@@ -107,6 +112,38 @@ def grouping(name: str, labels: dict) -> dict:
     }
 
 
+MAX_DOMAINS = 10
+HOST_NAME = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+TRAEFIK_RULE = re.compile(r"^traefik\.(http|tcp)\.routers\.[^.]+\.rule$")
+TRAEFIK_HOST = re.compile(r"\bHost(?:SNI)?\(([^)]*)\)")
+CADDY_SITE = re.compile(r"^caddy(_\d+)?$")
+
+
+def domains(labels) -> list:
+    """[(domain, proxy)] a reverse proxy routes to this container, from its labels; only host names leave
+    this function (a label value can hold other things, such as a password hash in a middleware)."""
+    labels = labels or {}
+    out = []
+
+    def add(name, proxy):
+        name = name.strip().strip("`\"'").lower().rstrip(".")
+        if len(name) <= 253 and HOST_NAME.match(name) and (name, proxy) not in out:
+            out.append((name, proxy))
+
+    if str(labels.get("traefik.enable", "")).lower() != "false":
+        for k in sorted(labels):
+            if TRAEFIK_RULE.match(k):
+                for args in TRAEFIK_HOST.findall(str(labels[k])):
+                    for name in re.findall(r"[`\"']([^`\"']+)[`\"']", args):
+                        add(name, "traefik")
+    for k in sorted(labels):
+        if CADDY_SITE.match(k):
+            for site in re.split(r"[,\s]+", str(labels[k])):
+                site = re.sub(r"^[a-z]+://", "", site.lower()).split("/")[0]
+                add(re.sub(r":\d+$", "", site), "caddy")
+    return out[:MAX_DOMAINS]
+
+
 def memory_working_set(ms: dict):
     usage = ms.get("usage")
     if usage is None:
@@ -167,6 +204,16 @@ def collect(cfg: dict, metrics, state: dict, api=None, now: float | None = None)
                     restart_policy=(host.get("RestartPolicy") or {}).get("Name", "") or "no", **g)
         status = st.get("Status", "unknown")
         metrics.add("axioryn_container_state", 1, "Container state.", state=status, **c)
+        # published ports: a connection to host_port on this server reaches the container's port (service map)
+        if status == "running":
+            for spec, binds in sorted(((d.get("NetworkSettings") or {}).get("Ports") or {}).items()):
+                port, _, proto = spec.partition("/")
+                for host_port in sorted({b.get("HostPort", "") for b in binds or [] if b.get("HostPort")}):
+                    metrics.add("axioryn_container_port", 1, "Port published by a running container: host_port -> port.",
+                                proto=proto or "tcp", port=port, host_port=host_port, **c)
+            for domain, proxy in domains(cfg_.get("Labels")):
+                metrics.add("axioryn_container_domain", 1, "Host name a reverse proxy (Traefik / Caddy labels) sends to a running container.",
+                            domain=domain, proxy=proxy, **c)
         health = (st.get("Health") or {}).get("Status")
         if health:
             metrics.add("axioryn_container_health", 1, "Container HEALTHCHECK result.", health=health, **c)
