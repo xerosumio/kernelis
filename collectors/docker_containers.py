@@ -30,6 +30,8 @@ Metrics (label container = container name):
   axioryn_container_memory_limit_bytes{container}    only when limited
   axioryn_container_network_receive_bytes_total / _transmit_bytes_total{container}
 
+With "app_traffic": true (install.sh --app-traffic; off by default): how much of it is internet traffic, app_traffic.py.
+
 Stopped containers are reported for 7 days after they stopped (old leftovers are not).
 """
 
@@ -40,9 +42,12 @@ import json
 import os
 import re
 import socket
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
+
+import app_traffic
 
 SOCKET = "/var/run/docker.sock"
 MAX_CONTAINERS = 300
@@ -244,3 +249,9 @@ def collect(cfg: dict, metrics, state: dict, api=None, now: float | None = None)
         if nets:
             metrics.add("axioryn_container_network_receive_bytes_total", sum(n.get("rx_bytes", 0) for n in nets.values()), "Bytes received.", "counter", **c)
             metrics.add("axioryn_container_network_transmit_bytes_total", sum(n.get("tx_bytes", 0) for n in nets.values()), "Bytes sent.", "counter", **c)
+
+    if cfg.get("app_traffic"):
+        try:
+            app_traffic.collect(running, api("/networks"), metrics, state.setdefault("app_traffic", {}))
+        except Exception as e:  # noqa: BLE001 - the containers' other numbers do not depend on it
+            print("app_traffic: %s" % e, file=sys.stderr)

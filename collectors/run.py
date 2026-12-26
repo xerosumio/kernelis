@@ -187,6 +187,9 @@ def preview(cfg: dict, out: str, only=None, full: bool = False) -> int:
     samples_file = os.path.join(out, "log-samples.jsonl")
     if cfg.get("logs"):
         cfg["logs"].update(ship_url="", preview_file=samples_file, backfill_bytes=64 * 1024, backfill_seconds=3600)
+    counts_traffic = bool((cfg.get("docker") or {}).get("app_traffic"))
+    if counts_traffic:
+        cfg["docker"]["app_traffic"] = False  # it would add its counters to the kernel; a preview changes nothing
     trivy_on = bool((cfg.get("trivy") or {}).get("enabled"))
     if cfg.get("trivy"):
         cfg["trivy"]["enabled"] = False
@@ -239,6 +242,9 @@ def preview(cfg: dict, out: str, only=None, full: bool = False) -> int:
             w("   %s  (%d)\n" % (metric, len(xs)))
             for x in shown:
                 w("      %s\n" % (x if len(x) <= 300 else x[:297] + "..."))
+    if counts_traffic and (not only or "docker_containers" in only):
+        w("\n-- app traffic: not run in the preview (it adds counters to the kernel). It sends, per container, the bytes from and\n"
+          "   to public addresses and to the proxies in front of it; metrics axioryn_container_public_* / _gateway_*.\n")
     if trivy_on and (not only or "app_vulns" in only):
         w("\n-- app_vulns: not run in the preview (needs the platform's vulnerability database). Once a day it sends the\n"
           "   names and versions of the packages found in app dependencies and running images, and gets back the\n"

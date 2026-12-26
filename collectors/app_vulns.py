@@ -88,6 +88,7 @@ import urllib.request
 
 import gosymbols
 import javadb
+from common import USER_AGENT
 
 RESCAN = 86400
 TARGET_TIMEOUT = 600
@@ -368,7 +369,7 @@ def ship_inventory(cfg: dict, kind: str, target: str, pkgs: list, now: float) ->
                                    "ecosystem": p[0], "name": p[1], "version": p[2]}) + "\n"
                        for p in pkgs[i:i + 1000]).encode()
         req = urllib.request.Request(url, data=body, method="POST", headers={
-            "Authorization": "Bearer " + token, "Content-Type": "application/stream+json"})
+            "Authorization": "Bearer " + token, "Content-Type": "application/stream+json", "User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=30) as r:
             r.read()
 

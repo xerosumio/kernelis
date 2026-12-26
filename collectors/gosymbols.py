@@ -34,6 +34,8 @@ import os
 import subprocess
 import urllib.request
 
+from common import USER_AGENT
+
 EXTRACT_TIMEOUT = 120
 ANALYZE_TIMEOUT = 180
 MAX_PROGRAMS = 10  # per target and scan
@@ -104,7 +106,8 @@ def analyze(cfg: dict, blob: bytes) -> str:
     with open(cfg.get("token_file", "/etc/kernelis/ingest-token"), encoding="utf-8") as f:
         token = f.read().strip()
     req = urllib.request.Request(g["url"].rstrip("/") + "/analyze", data=gzip.compress(blob), method="POST", headers={
-        "Authorization": "Bearer " + token, "Content-Type": "application/json", "Content-Encoding": "gzip"})
+        "Authorization": "Bearer " + token, "Content-Type": "application/json", "Content-Encoding": "gzip",
+        "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=ANALYZE_TIMEOUT) as r:
         return r.read().decode("utf-8", "replace")
 

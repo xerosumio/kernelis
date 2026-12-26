@@ -17,11 +17,11 @@ id=$(curl -sf -m 2 -H 'Metadata-Flavor: Google' \
   http://169.254.169.254/computeMetadata/v1/instance/id 2>/dev/null) \
   && [ -n "$id" ] && { echo "$id"; exit 0; }
 
-# Huawei Cloud ECS (OpenStack-compatible metadata): server uuid
+# Clouds with OpenStack-compatible metadata: server uuid
 id=$(curl -sf -m 2 http://169.254.169.254/openstack/latest/meta_data.json 2>/dev/null \
   | sed -n 's/.*"uuid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') && [ -n "$id" ] && { echo "$id"; exit 0; }
 
-# Alibaba Cloud ECS
+# A cloud whose metadata service has an address of its own
 id=$(curl -sf -m 2 http://100.100.100.200/latest/meta-data/instance-id 2>/dev/null) \
   && [ -n "$id" ] && { echo "$id"; exit 0; }
 

@@ -24,7 +24,7 @@
 #                                   while the platform is unreachable
 #   collectors     every 60s        git versions, SSH logins, local backups, kernelis-collectors.timer
 #                                   API requests, error logs of every app, listening ports, suspicious
-#                                   processes, changes of security files (python3, stdlib)
+#                                   processes, changes of security files (Python 3.7+, stdlib)
 #   connwatch      every 2s         which process opened each outbound connection, and the names of the
 #                                   public addresses called, from DNS answers (service map)
 #                  every 6h         pending security updates, OS support end, kernelis-vulns.timer
@@ -50,7 +50,7 @@
 #                  with --profile apply on top of it (e.g. --profile minimal --ssh)
 #
 # The server's identity (asset_id) is its cloud instance ID, detected from the
-# cloud metadata service (AWS, Google Cloud, Huawei Cloud, Alibaba Cloud). When none is found
+# cloud metadata service (AWS, Google Cloud and others). When none is found
 # it is the hostname plus a 4-digit random number, so two machines with the same
 # hostname in one organisation stay separate. The number is saved, so a later
 # re-run keeps the same id. The group comes from cloud tags (or from
@@ -91,6 +91,10 @@
 #   --scan-images          also scan the images of running containers (off by default: exporting and
 #                          unpacking images takes a lot of memory on the server; better scanned where
 #                          they are built, or in the registry); --no-scan-images turns it off again
+#   --app-traffic          count the internet traffic of each Docker container apart from the calls between
+#                          containers (off by default): two nftables tables named kernelis_traffic that
+#                          only count, and never drop or change a packet. Needs the nft command (package
+#                          nftables; not installed by this script). --no-app-traffic removes them again
 #   --govulncheck          for running Go programs, ask govulncheck whether the vulnerable function is
 #                          in the program (off by default; needs the platform's govulncheck service:
 #                          the program's function names go to it, no code); --no-govulncheck turns it off
@@ -155,13 +159,13 @@ main() {
   # Where it lives, and who runs vmagent.
   local ROOT=$ROOT_DIR ETC=$ETC_DIR VAR=$VAR_DIR AGENT_USER=$USER_NAME
   local CONF=$ETC/install.conf
-  local COLLECTORS="run.py common.py masking.py bip39_english.txt git_version.py ssh_login.py local_backup.py http_access.py chain_rpc.py app_logs.py host_security.py firewall.py connections.py connwatch.py docker_containers.py processes.py vulns.py app_vulns.py javadb.py gosymbols.py agent_disk.py detect_asset_id.sh"
+  local COLLECTORS="run.py common.py masking.py bip39_english.txt git_version.py ssh_login.py local_backup.py http_access.py chain_rpc.py app_logs.py host_security.py firewall.py connections.py connwatch.py docker_containers.py processes.py vulns.py app_vulns.py javadb.py gosymbols.py agent_disk.py app_traffic.py detect_asset_id.sh"
   # set by kernelis-update when it runs this script
   local AUTO="${KERNELIS_AUTO_UPDATE:-}"
 
   # ---------------------------------------------------------- settings
   # Previous run's settings are the defaults, so a bare re-run upgrades in place.
-  local TOKEN="" URL="" INGEST="" ASSET_ID="" SCRAPE="" BACKUPS="" SSH_ALLOW="" HTTP_LOGS="" LOG_FILES="" NO_LOGS="" NO_SECURITY="" NO_TRIVY="" SCAN_PATHS="" NO_AUTO_UPDATE="" SCAN_IMAGES="" GOVULNCHECK=""
+  local TOKEN="" URL="" INGEST="" ASSET_ID="" SCRAPE="" BACKUPS="" SSH_ALLOW="" HTTP_LOGS="" LOG_FILES="" NO_LOGS="" NO_SECURITY="" NO_TRIVY="" SCAN_PATHS="" NO_AUTO_UPDATE="" SCAN_IMAGES="" GOVULNCHECK="" APP_TRAFFIC=""
   local NO_SSH="" NO_CONTAINERS="" NO_HTTP="" PROFILE=""
   local GROUP="" ENV="" NAME="" APPS="" PROBE=""
   local conf_read=""
@@ -237,6 +241,8 @@ main() {
       --trivy) NO_TRIVY=""; shift ;;
       --scan-images) SCAN_IMAGES=1; shift ;;
       --no-scan-images) SCAN_IMAGES=""; shift ;;
+      --app-traffic) APP_TRAFFIC=1; shift ;;
+      --no-app-traffic) APP_TRAFFIC=""; shift ;;
       --govulncheck) GOVULNCHECK=1; shift ;;
       --no-govulncheck) GOVULNCHECK=""; shift ;;
       --scan-path)
@@ -456,7 +462,7 @@ main() {
     printf 'SCRAPE=%q\nBACKUPS=%q\nSSH_ALLOW=%q\nHTTP_LOGS=%q\n' "$SCRAPE" "$BACKUPS" "$SSH_ALLOW" "$HTTP_LOGS"
     printf 'LOG_FILES=%q\nNO_LOGS=%q\nNO_SECURITY=%q\nNO_TRIVY=%q\nSCAN_PATHS=%q\nNO_AUTO_UPDATE=%q\n' "$LOG_FILES" "$NO_LOGS" "$NO_SECURITY" "$NO_TRIVY" "$SCAN_PATHS" "$NO_AUTO_UPDATE"
     printf 'PROFILE=%q\nNO_SSH=%q\nNO_CONTAINERS=%q\nNO_HTTP=%q\n' "$PROFILE" "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP"
-    printf 'NODE_EXPORTER_PORT=%q\nVMAGENT_PORT=%q\nSCAN_IMAGES=%q\nGOVULNCHECK=%q\n' "$NODE_EXPORTER_PORT" "$VMAGENT_PORT" "$SCAN_IMAGES" "$GOVULNCHECK"
+    printf 'NODE_EXPORTER_PORT=%q\nVMAGENT_PORT=%q\nSCAN_IMAGES=%q\nGOVULNCHECK=%q\nAPP_TRAFFIC=%q\n' "$NODE_EXPORTER_PORT" "$VMAGENT_PORT" "$SCAN_IMAGES" "$GOVULNCHECK" "$APP_TRAFFIC"
     printf 'GROUP=%q\nENV=%q\nNAME=%q\nAPPS=%q\nPROBE=%q\n' "$GROUP" "$ENV" "$NAME" "$APPS" "$PROBE"
   } >"$CONF"
   chmod 0600 "$CONF"
@@ -919,6 +925,11 @@ EOF
   else
     systemctl disable --now kernelis-connwatch.service 2>/dev/null || true
   fi
+  if [ -z "$APP_TRAFFIC" ] || [ -n "$NO_CONTAINERS" ]; then
+    drop_traffic_tables
+  elif ! PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null; then
+    log "warning: --app-traffic needs the nft command, which is not here: nothing is counted until the package nftables is installed"
+  fi
   if [ -z "$NO_SECURITY" ]; then
     systemctl enable --quiet kernelis-vulns.timer
     systemctl start kernelis-vulns.timer
@@ -1053,6 +1064,14 @@ limits() {
   return 0
 }
 
+# The counters of --app-traffic (app_traffic.py): the two nftables tables of our name, if they are there.
+drop_traffic_tables() {
+  local f
+  for f in inet bridge; do
+    PATH="$PATH:/usr/sbin:/sbin" nft delete table "$f" kernelis_traffic 2>/dev/null || true
+  done
+}
+
 # install.conf written before the server grouping was renamed says PROJECT=: an agent that updates
 # itself (or a re-run) rewrites it once to GROUP=, so nothing reads PROJECT afterwards. A ROLE= line
 # (the server role, since removed) is dropped.
@@ -1066,11 +1085,11 @@ migrate_conf() {
 # farsight.json, the collectors' settings: VAR ETC ASSET_ID AGENT_VERSION TRIVY
 farsight_json() {
   python3 - "$1" "$SSH_ALLOW" "$BACKUPS" "$HTTP_LOGS" "$LOG_FILES" "$NO_LOGS" "$INGEST" "$2" "$3" "$4" "$GROUP" "$ENV" "$NAME" "$APPS" "$PROBE" "$NO_SECURITY" "$5" "$SCAN_PATHS" "$ROOT" \
-    "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP" "${SCAN_IMAGES:-}" "${govulncheck:-}" <<'PY'
+    "$NO_SSH" "$NO_CONTAINERS" "$NO_HTTP" "${SCAN_IMAGES:-}" "${govulncheck:-}" "${APP_TRAFFIC:-}" <<'PY'
 import json, re, sys
 var, allow, backups, http_logs, log_files, no_logs, ingest, etc, asset_id, agent_version = sys.argv[1:11]
 group, env, name, apps, probe, no_security, trivy, scan_paths, root = sys.argv[11:20]
-no_ssh, no_containers, no_http, scan_images, go_symbols = sys.argv[20:25]
+no_ssh, no_containers, no_http, scan_images, go_symbols, app_traffic = sys.argv[20:26]
 logs = [dict(zip(("app", "path"), x.split("=", 1))) for x in filter(None, http_logs.split("|"))]
 local = []
 for item in filter(None, backups.split("|")):
@@ -1108,7 +1127,8 @@ print(json.dumps({
                  # where kernelis-connwatch.service writes: the state directory of this install
                  "connwatch_file": var + "/state/connwatch.json"},
     # Docker containers: state, health, restarts, CPU / memory (read-only Docker API; nothing without Docker)
-    "docker": {"enabled": not no_containers},
+    # app_traffic (--app-traffic): each container's internet traffic, by counting-only nftables tables
+    "docker": {"enabled": not no_containers, "app_traffic": bool(app_traffic) and not no_containers},
     # top processes by CPU / memory / disk (from /proc), and the agent's own services
     "processes": {"enabled": True},
     # app dependencies and container images, once a day (kernelis-vulns.timer). The database is on
@@ -1218,6 +1238,7 @@ do_uninstall() {
   remove_units $(printf '%s\n' "$units" | grep '\.timer$') $(printf '%s\n' "$units" | grep '\.service$') $(printf '%s\n' "$units" | grep '\.slice$')
   systemctl stop kernelis-vulns-first.timer kernelis-vulns-first.service 2>/dev/null || true # the first check, if still waiting (a transient unit)
   systemctl daemon-reload
+  drop_traffic_tables
   for l in /usr/local/bin/kernelis-update /usr/local/bin/kernelis-preview; do
     [ -L "$l" ] || continue
     t=$(readlink "$l")
@@ -1286,6 +1307,18 @@ signed_release() {
   done
 }
 
+# python_check PYTHON: its version if the collectors run with it (they do not load before 3.7);
+# otherwise what is wrong, and 1.
+python_check() {
+  local v
+  if v=$("$1" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(sys.version_info < (3, 7))' 2>/dev/null); then
+    echo "$v"
+  else
+    echo "$1 is ${v:-missing or does not start}: the collectors need Python 3.7 or newer"
+    return 1
+  fi
+}
+
 # ------------------------------------------------------------------ preflight
 # Checks before anything is changed: one line each; returns 1 if the install must not go on.
 preflight() {
@@ -1300,11 +1333,8 @@ preflight() {
     *) pf FAIL "CPU $(uname -m): only x86_64 and arm64 are supported" ;;
   esac
   if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then pf ok "systemd"; else pf FAIL "systemd is required (not running here)"; fi
-  if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null; then
-    pf ok "python3 $(python3 -c 'import platform; print(platform.python_version())')"
-  else
-    pf FAIL "python3 (3.6 or newer) is required for the collectors"
-  fi
+  # the one the services start, not the first python3 on PATH
+  if x=$(python_check /usr/bin/python3); then pf ok "python3 $x"; else pf FAIL "$x"; fi
   if command -v curl >/dev/null; then pf ok "curl"; else pf FAIL "curl is required"; fi
   if [ "${mem_mb:-0}" -ge 1024 ]; then pf ok "memory: $mem_mb MB; the agent may use at most $agent_mem_mb MB of it"
   else pf warn "memory: $mem_mb MB; the agent's ceiling is $agent_mem_mb MB (its minimum)"; fi
@@ -1526,6 +1556,7 @@ Collectors
                   top processes, agent services; host metrics (node_exporter)
   SSH logins      $(onoff "$ssh_on" --no-ssh) (logins, failures, new sources, sudo; auth lines in the system log)
   containers      $(onoff "$ctr_on" --no-containers) (Docker: state, health, restarts, CPU / memory; container logs, image scans)
+  app traffic     $(onoff "$( [ -n "$ctr_on" ] && echo "$APP_TRAFFIC" )" "only with --app-traffic") (internet traffic of each container: two nftables tables that only count, no packets read)
   API requests    $(onoff "$http_on" --no-http) (from proxy access logs: nginx, Apache, Traefik, Caddy, HAProxy$( [ -n "$ctr_on" ] && echo ", also in containers" ))
   error logs      $(onoff "$logs_on" --no-logs)
   security        $(onoff "$sec_on" --no-security) (listening ports, firewall, suspicious processes, security files; every 6 h: security updates, OS support, reboot)
@@ -1550,8 +1581,8 @@ EOF
 # ------------------------------------------------------------------ --preview-data
 # The collectors of this script's version, run once with the options given, into a temporary directory.
 preview_data() {
-  command -v python3 >/dev/null || die "python3 is required"
-  local out f
+  local out f x
+  x=$(python_check python3) || die "$x"
   out=$(mktemp -d "${TMPDIR:-/tmp}/kernelis-preview.XXXXXX")
   mkdir -p "$out/collectors"
   get_collectors "$out/collectors"

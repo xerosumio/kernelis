@@ -70,6 +70,7 @@ def test_who_talks_to_whom():
 
 def test_limits_merge_public_peers_and_cap_series(monkeypatch):
     monkeypatch.setattr(cn, "MAX_PUBLIC_OUT", 1)
+    monkeypatch.setattr(cn, "OWN_PUBLIC", 1)
     out = {("a", "", "198.51.100.4", 443, "", ""): 5, ("a", "", "198.51.100.5", 443, "", ""): 2,
            ("a", "", "198.51.100.6", 443, "", ""): 1, ("a", "", "10.0.2.9", 9944, "", ""): 3}
     merged, _, cut = cn.limit(out, {})
@@ -79,6 +80,76 @@ def test_limits_merge_public_peers_and_cap_series(monkeypatch):
     monkeypatch.setattr(cn, "MAX_OUT", 1)
     merged, _, cut = cn.limit(out, {})
     assert list(merged) == [("a", "", "198.51.100.4", 443, "", "")] and cut
+
+
+def named(out, names=None):
+    """caller -> its public addresses that are named, and how many are named in all"""
+    kept, _, cut = cn.limit(out, {}, names)
+    by = {}
+    for (p, c, ip, _port, _pp, _pc) in kept:
+        if ip not in ("local", "internet") and not cn._internal(cn._ip(ip)):
+            by.setdefault(c or p, set()).add(ip)
+    return by, len(set().union(*by.values())), cut
+
+
+def test_every_caller_keeps_addresses_of_its_own():
+    # one container calls 400 addresses, each over many connections; twenty others have one to each member of their database
+    out = {("node crawl.js", "crawler00000", "203.0.%d.%d" % (i // 200, i % 200), 443, "", ""): 50 for i in range(400)}
+    for a in range(20):
+        for m in range(3):
+            out[("node server.js", "app%09d" % a, "198.51.100.%d" % (a * 3 + m), 27017, "", "")] = 1
+    out[("curl", "", "192.0.2.7", 443, "", "")] = 1
+    out[("", "", "192.0.2.8", 443, "", "")] = 1
+    by, n, cut = named(out)
+    assert all(by["app%09d" % a] == {"198.51.100.%d" % (a * 3 + m) for m in range(3)} for a in range(20))
+    assert by["curl"] == {"192.0.2.7"} and by[""] == {"192.0.2.8"} and not cut
+    assert len(by["crawler00000"]) == cn.OWN_PUBLIC and n == 20 * 3 + 2 + cn.OWN_PUBLIC
+    # what is left out is still counted, by its port
+    kept, _, _ = cn.limit(out, {})
+    assert kept[("node crawl.js", "crawler00000", "internet", 443, "", "")] == (400 - cn.OWN_PUBLIC) * 50
+
+
+def test_alone_a_caller_names_the_busiest():
+    out = {("node", "aaaaaaaaaaaa", "203.0.%d.%d" % (i // 200, i % 200), 443, "", ""): 1000 - i for i in range(400)}
+    by, n, _ = named(out)
+    assert n == cn.MAX_PUBLIC_OUT and by["aaaaaaaaaaaa"] == {"203.0.0.%d" % i for i in range(cn.MAX_PUBLIC_OUT)}
+
+
+def test_one_address_of_each_thing_before_a_second_of_any(monkeypatch):
+    monkeypatch.setattr(cn, "MAX_PUBLIC_OUT", 0)
+    app = ("node", "aaaaaaaaaaaa")
+    # two database clusters of three and an API called once: seven addresses, six kept
+    out = {app + ("198.51.100.%d" % i, 27017, "", ""): 20 - i for i in range(6)}
+    out[app + ("192.0.2.1", 443, "", "")] = 1
+    names = {"198.51.100.%d" % i: ["db-00-0%d.%s.example.net" % (i % 3, "abc" if i < 3 else "xyz")] for i in range(6)}
+    names["192.0.2.1"] = ["api.example.com"]
+    by, n, _ = named(out, names)
+    assert n == cn.OWN_PUBLIC and "192.0.2.1" in by["aaaaaaaaaaaa"] and "198.51.100.5" not in by["aaaaaaaaaaaa"]
+    # without names the port tells things apart
+    monkeypatch.setattr(cn, "OWN_PUBLIC", 2)
+    assert named(out)[0]["aaaaaaaaaaaa"] == {"198.51.100.0", "192.0.2.1"}
+    monkeypatch.setattr(cn, "OWN_PUBLIC", 3)
+    assert named(out, names)[0]["aaaaaaaaaaaa"] == {"198.51.100.0", "198.51.100.3", "192.0.2.1"}
+    # an address called on two ports takes one place
+    out[app + ("198.51.100.0", 443, "", "")] = 5
+    assert named(out, names)[0]["aaaaaaaaaaaa"] == {"198.51.100.0", "198.51.100.3", "192.0.2.1"}
+
+
+def test_a_peer_to_peer_node_leaves_the_rest_of_the_map():
+    out = {("node", "chain0000000", "203.%d.%d.9" % (i // 200, i % 200), 20000 + i, "", ""): 1 for i in range(3000)}
+    out[("node server.js", "aaaaaaaaaaaa", "198.51.100.4", 443, "", "")] = 1
+    out[("node server.js", "aaaaaaaaaaaa", "local", 5432, "postgres", "bbbbbbbbbbbb")] = 1
+    out[("node server.js", "aaaaaaaaaaaa", "10.0.2.9", 9944, "", "")] = 1
+    kept, _, cut = cn.limit(out, {})
+    assert cut and len(kept) == cn.MAX_OUT
+    assert sum(k[1] == "aaaaaaaaaaaa" and k[2] != "internet" for k in kept) == 3
+    assert named(out)[1] == cn.MAX_PUBLIC_OUT
+
+
+def test_many_callers_share_the_most_there_can_be():
+    out = {("node", "app%09d" % a, "198.%d.100.%d" % (18 + a, i), 443, "", ""): 200 - a for a in range(100) for i in range(8)}
+    by, n, _ = named(out)
+    assert n == cn.MAX_PUBLIC_ALL and len(by) == 100  # everyone has one before the busiest have a third
 
 
 def test_read_tables_stops_at_the_limits(tmp_path, monkeypatch):
@@ -221,6 +292,23 @@ def test_names_of_public_peers(tmp_path):
     assert cn.peer_names(str(f), {"198.51.100.7"}, 150) == {}
     f.write_text("[]")
     assert cn.peer_names(str(f), {"198.51.100.7"}, 150) == {} and cn.peer_names(None, set(), 1) == {}
+
+
+def test_only_the_names_of_kept_addresses_are_sent(tmp_path, monkeypatch):
+    monkeypatch.setattr(cn, "MAX_PUBLIC_OUT", 0)
+    monkeypatch.setattr(cn, "OWN_PUBLIC", 1)
+    (tmp_path / "1" / "net").mkdir(parents=True)
+    (tmp_path / "1" / "net" / "tcp").write_text("x")
+    f = tmp_path / "connwatch.json"
+    f.write_text('{"t": 100, "conns": {}, "names": {"198.51.100.7": {"b.example.com": 90, "a.example.com": 80}, "198.51.100.8": {"c.example.com": 90}}}')
+    procs = [proc(1, "systemd", HOST), proc(7, "app", HOST, socks=("70", "71", "72"))]
+    rows = [("10.0.1.5", 41000, "198.51.100.7", 443, E, "70"), ("10.0.1.5", 41001, "198.51.100.7", 443, E, "71"), ("10.0.1.5", 41002, "198.51.100.8", 443, E, "72")]
+    m = Metrics()
+    cn.collect(m, procs, lambda text: rows if text else [], str(tmp_path), watch_file=str(f), now=150)
+    text = m.render()
+    assert text.count("axioryn_peer_name{") == 2 and "c.example.com" not in text
+    assert 'axioryn_peer_name{domain="a.example.com",peer_ip="198.51.100.7"} 1' in text
+    assert 'peer_ip="internet",peer_port="443",peer_process="",process="app"} 1' in text
 
 
 def test_host_security_reads_the_configured_connwatch_file(monkeypatch):

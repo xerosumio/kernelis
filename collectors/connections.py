@@ -12,7 +12,8 @@ are seen too. Each is one of:
   outbound  this side is the client (its local port is not one it listens on): edge
             process/container -> peer address:port. A peer on this same host (loopback, a
             container's address, another of the host's addresses) is named here: its process and
-            container. Public peers beyond the busiest MAX_PUBLIC_OUT become "internet".
+            container. Of the public peers every container and every program of the host keeps a
+            few of its own, then the busiest are kept (public_rest); the others become "internet".
             A closed connection has no process any more: it is named from the connections seen
             open before, by its exact addresses and ports (the previous runs, and connwatch.py,
             which looks every few seconds and so also names short programs: apt, curl ...);
@@ -49,15 +50,18 @@ from processes import group_name
 
 MAX_ROWS = 50_000
 TIME_BUDGET = 2.0
-MAX_OUT = 300
+MAX_OUT = 500
 MAX_IN = 200
-MAX_PUBLIC_OUT = 30
+OWN_PUBLIC = 6  # public addresses every container / program of the host keeps, whatever the others call
+MAX_PUBLIC_OUT = 60  # with the busiest of the others up to this many on a server ...
+MAX_PUBLIC_ALL = 150  # ... and never more than this, however many call out
 MAX_NAMES = 3  # names per public peer
 NAMES_AGE = 600  # a file connwatch has not written for so long: its names are not used
 TCP_LISTEN, TCP_ESTABLISHED = "0A", "01"
 # FIN_WAIT1/2, TIME_WAIT, CLOSE_WAIT, LAST_ACK, CLOSING: closed or closing, kept a while by the kernel
 TCP_CLOSED = {"04", "05", "06", "08", "09", "0B"}
 SOCKET = re.compile(r"socket:\[(\d+)\]$")
+DIGITS = re.compile(r"\d+")
 SEEN_KEEP = 180  # seconds a connection seen open is remembered (TIME_WAIT lasts 60 s)
 WATCH_FILE = "/var/lib/kernelis/state/connwatch.json"
 
@@ -252,23 +256,48 @@ def peer_names(watch_file: str | None, ips: set, now: float) -> dict:
         return {}
 
 
-def limit(out: dict, inbound: dict) -> tuple:
-    """Public peers beyond the busiest MAX_PUBLIC_OUT become "internet"; at most MAX_OUT / MAX_IN series."""
-    public: dict = {}
-    for (_p, _c, ip, _port, _pp, _pc), n in out.items():
+def public_rest(out: dict, names: dict | None = None) -> set:
+    """The public addresses that are not kept. Every caller (a container, a program of the host) keeps its
+    first OWN_PUBLIC, so that one with thousands of peers does not leave the others without any. Its first:
+    one address of each thing it calls (a port and a name), the busiest thing first, then a second of each
+    and so on: the members of its database cluster do not push out the API it calls now and then."""
+    names = names or {}
+    total: dict = {}  # address -> connections, of all callers
+    calls: dict = {}  # caller -> thing -> address -> connections
+    for (p, c, ip, port, _pp, _pc), n in out.items():
         a = _ip(ip) if ip != "local" else None
-        if a is not None and not _internal(a):
-            public[ip] = public.get(ip, 0) + n
-    keep = {ip for ip, _ in sorted(public.items(), key=lambda x: -x[1])[:MAX_PUBLIC_OUT]}
+        if a is None or _internal(a):
+            continue
+        total[ip] = total.get(ip, 0) + n
+        # db-00-01.abc.example.net and db-00-02.abc.example.net: one thing
+        thing = (port, DIGITS.sub("#", (names.get(ip) or [""])[0]))
+        at = calls.setdefault((c, "" if c else p), {}).setdefault(thing, {})
+        at[ip] = at.get(ip, 0) + n
+    place: dict = {}  # address -> its place in the list of the caller that has it highest
+    for things in calls.values():
+        order = []
+        for t, at in enumerate(sorted(things.values(), key=lambda at: (-sum(at.values()), min(at)))):
+            order += [(i, t, ip) for i, (ip, _n) in enumerate(sorted(at.items(), key=lambda x: (-x[1], x[0])))]
+        for i, ip in enumerate(dict.fromkeys(ip for _i, _t, ip in sorted(order))):
+            place[ip] = min(place.get(ip, i), i)
+    own = sum(1 for i in place.values() if i < OWN_PUBLIC)
+    ranked = sorted(total, key=lambda ip: (min(place[ip], OWN_PUBLIC), -total[ip], ip))
+    return set(ranked[min(max(own, MAX_PUBLIC_OUT), MAX_PUBLIC_ALL):])
+
+
+def limit(out: dict, inbound: dict, names: dict | None = None) -> tuple:
+    """The public peers that are not kept (public_rest) become "internet"; at most MAX_OUT / MAX_IN series."""
+    rest = public_rest(out, names)
     merged: dict = {}
     for (p, c, ip, port, pp, pc), n in out.items():
-        if ip in public and ip not in keep:
+        if ip in rest:
             ip = "internet"
         k = (p, c, ip, port, pp, pc)
         merged[k] = merged.get(k, 0) + n
-    top = lambda d, n: dict(sorted(d.items(), key=lambda x: (-x[1], x[0]))[:n])  # noqa: E731
+    # over the limit, what has no address goes first: a peer-to-peer node has one such row for every port of its peers
+    rows = sorted(merged.items(), key=lambda x: (x[0][2] == "internet", -x[1], x[0]))
     cut = len(merged) > MAX_OUT or len(inbound) > MAX_IN
-    return top(merged, MAX_OUT), top(inbound, MAX_IN), cut
+    return dict(rows[:MAX_OUT]), dict(sorted(inbound.items(), key=lambda x: (-x[1], x[0]))[:MAX_IN]), cut
 
 
 def collect(metrics, procs: list, parse, proc: str = "/proc", state: dict | None = None,
@@ -276,7 +305,9 @@ def collect(metrics, procs: list, parse, proc: str = "/proc", state: dict | None
     now = now or time.time()
     nss = namespaces(procs)
     tables, truncated = read_tables(nss, parse, proc)
-    out, inbound, cut = limit(*build(procs, nss, tables, remembered(state, watch_file, now)))
+    out, inbound = build(procs, nss, tables, remembered(state, watch_file, now))
+    names = peer_names(watch_file, {k[2] for k in out}, now)
+    out, inbound, cut = limit(out, inbound, names)
     if state is not None:
         # this run's open connections, for the next runs: named when they have closed
         kept = {k: v for k, v in (state.get("conn_seen") or {}).items() if now - v[2] <= SEEN_KEEP}
@@ -287,8 +318,8 @@ def collect(metrics, procs: list, parse, proc: str = "/proc", state: dict | None
     for (p, c, ip, port, pp, pc), n in sorted(out.items()):
         metrics.add("axioryn_conn_out", n, "TCP connections this side opened (open now or closed in the last minute), by peer (service map).",
                     process=p, container=c, peer_ip=ip, peer_port=port, peer_process=pp, peer_container=pc)
-    for ip, names in sorted(peer_names(watch_file, {k[2] for k in out}, now).items()):
-        for domain in names:
+    for ip in sorted({k[2] for k in out} & names.keys()):
+        for domain in names[ip]:
             metrics.add("axioryn_peer_name", 1, "Names the public addresses this server calls were looked up by, from the DNS answers it got (service map).",
                         peer_ip=ip, domain=domain)
     for (p, c, port, peer), n in sorted(inbound.items()):

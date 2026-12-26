@@ -41,6 +41,8 @@ import time
 import urllib.request
 import zipfile
 
+from common import USER_AGENT
+
 STALE_DAYS = 7
 MAX_JARS = 3000  # archives opened per run
 MAX_READ_BYTES = 1024 ** 3  # bytes hashed / unpacked per run
@@ -259,7 +261,8 @@ def base_url(cfg: dict) -> str:
 def ask(url: str, token: str, req: dict, opener=None) -> dict:
     data = json.dumps(req, separators=(",", ":")).encode("utf-8")
     r = urllib.request.Request(url + "/lookup", data=data, method="POST",
-                               headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                               headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                                        "User-Agent": USER_AGENT})
     with (opener or urllib.request.urlopen)(r, timeout=SOCKET_TIMEOUT) as resp:
         out = json.loads(resp.read(64 << 20).decode("utf-8"))
     if not isinstance(out.get("rows"), list):

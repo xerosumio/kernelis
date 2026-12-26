@@ -53,6 +53,17 @@ def test_first_run_learns_then_detects_new_source():
     assert 'new="1",source_ip="203.0.113.5"' not in text
 
 
+def test_a_second_login_from_the_same_place_moves_its_time():
+    state = {"initialized": True}
+    line = "x sshd[1]: Accepted publickey for root from 127.0.0.1 port 1 ssh2"
+    for now in (100, 7300):
+        m = Metrics()
+        ssh_login.collect({}, m, state, now=now, lines=[line])
+    said = [row for row in m.render().splitlines() if row.startswith("axioryn_ssh_last_login_timestamp_seconds{")]
+    assert said == ['axioryn_ssh_last_login_timestamp_seconds{method="publickey",new="0",source_ip="127.0.0.1",user="root"} 7300']
+    assert 'axioryn_ssh_login_success_total{method="publickey",user="root"} 2' in m.render()
+
+
 def test_file_rotation(tmp_path):
     p = tmp_path / "auth.log"
     p.write_text("a\nb\npartial")

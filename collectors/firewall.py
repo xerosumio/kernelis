@@ -26,6 +26,8 @@ import shlex
 import shutil
 import subprocess
 
+import app_traffic
+
 MAX_RULES = 150
 MAX_DEPTH = 20
 BUILTIN = {"INPUT", "FORWARD", "OUTPUT", "PREROUTING", "POSTROUTING"}
@@ -227,6 +229,8 @@ def parse_nft(text: str, skip_xt: bool) -> list:
         c = it.get("chain")
         if c:
             fam, tbl = c.get("family"), c.get("table")
+            if tbl == app_traffic.TABLE:
+                continue  # the agent's own counters: nothing is filtered there
             if skip_xt and fam in ("ip", "ip6") and tbl in XT_TABLES:
                 continue
             key = (fam, tbl)

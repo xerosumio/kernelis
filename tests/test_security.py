@@ -123,6 +123,17 @@ def test_app_shells_in_containers():
     assert "abcdefghijklmnopqrstuvwxyz123456" not in st["app_shell"]["recent"][-1]["cmd"]  # masked
 
 
+def test_the_same_shell_again_moves_its_time(monkeypatch):
+    monkeypatch.setattr(hs, "processes", lambda _p: [])
+    monkeypatch.setattr(hs, "sockets", lambda _p: ([], []))
+    c = {"container": "0123456789ab", "process": "sh", "parent": "node", "cmd": "sh -c node main.js"}
+    state = {"app_shell": {"n": 3, "seen": [], "recent": [dict(c, t=100), dict(c, t=400, cmd="wget x"), dict(c, t=7300)]}}
+    m = Metrics()
+    hs.collect({"firewall": False, "connections": False}, m, state, now=7360, root="/nonexistent", addresses={})
+    said = [row for row in m.render().splitlines() if row.startswith("axioryn_app_shell_timestamp_seconds{")]
+    assert [row.rsplit(" ", 1)[1] for row in said] == ["7300", "400"]
+
+
 def test_proc_stat_parsing():
     assert hs._stat("1234 (my app (x)) S 77 1234 1234 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0") == (77, 98765)
     assert hs._stat("") == (0, 0)

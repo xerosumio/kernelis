@@ -1,4 +1,5 @@
 """install.sh helpers, run with bash (skipped where there is no bash)."""
+import ast
 import base64
 import sys
 import hashlib
@@ -123,9 +124,9 @@ def test_release_key_is_stored_under_the_new_names(tmp_path):
     with open(os.path.join(HERE, "collectors", "release.pub"), encoding="utf-8") as f:
         key = f.read().split()[3]
     pub = tmp_path / "release.pub"
-    pub.write_text('some-release namespaces="some-agent" ssh-ed25519 %s\n' % key, newline="\n")
+    pub.write_bytes(b'some-release namespaces="some-agent" ssh-ed25519 %s\n' % key.encode())
     other = tmp_path / "other.pub"
-    other.write_text('x namespaces="y" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKeyOtherKey00\n', newline="\n")
+    other.write_bytes(b'x namespaces="y" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKeyOtherKey00\n')
     fp = re.search(r'RELEASE_KEY_FP="([^"]+)"', script()).group(1)
     p, o = str(pub).replace("\\", "/"), str(other).replace("\\", "/")
     r = run_bash('RELEASE_KEY_FP=%s\nnormalize_release_pub %s\nnormalize_release_pub %s\n' % (fp, p, o))
@@ -180,6 +181,9 @@ def test_switches_reach_the_collectors_settings():
     # --govulncheck: off by default; the platform's service behind the same gateway as Trivy
     assert on["trivy"]["govulncheck"] == {"enabled": False, "binary": "/opt/kernelis/bin/govulncheck", "url": "https://p/govulncheck"}
     assert settings(govulncheck=1)["trivy"]["govulncheck"]["enabled"]
+    # --app-traffic: off by default, and never without containers
+    assert not on["docker"]["app_traffic"] and settings(APP_TRAFFIC=1)["docker"]["app_traffic"]
+    assert not settings(APP_TRAFFIC=1, NO_CONTAINERS=1)["docker"]["app_traffic"]
     assert on["security"]["connections"]  # the service map's connection counts: on with containers
     off = settings(NO_SSH=1, NO_CONTAINERS=1, NO_HTTP=1, SCAN_IMAGES=1)
     assert not off["ssh"]["enabled"] and not off["docker"]["enabled"] and not off["http"]["enabled"]
@@ -227,3 +231,48 @@ def test_project_option_names_the_new_one():
 def test_role_option_was_removed():
     r = plan("--role", "db")
     assert r.returncode != 0 and "--role was removed: leave it out" in r.stdout + r.stderr
+
+
+# ------------------------------------------------------------------ the Python it needs
+def fake_python(tmp_path, version):
+    """A python3 that says it is VERSION; what it runs, the real one runs."""
+    p = tmp_path / ("python-" + version)
+    nums = ", ".join(version.split("."))
+    p.write_bytes(('#!/bin/bash\nexec "%s" -c "import sys; sys.version_info = (%s)\n$2"\n' % (sys.executable.replace("\\", "/"), nums)).encode())
+    p.chmod(0o755)
+    return str(p).replace("\\", "/")
+
+
+@pytest.mark.skipif(not BASH, reason="no bash")
+def test_an_old_python_is_refused_before_anything_changes(tmp_path):
+    def check(py):
+        return run_bash('if x=$(python_check "%s"); then echo "ok|$x"; else echo "no|$x"; fi\n' % py).stdout.strip()
+    assert check(fake_python(tmp_path, "3.12.3")) == "ok|3.12.3"
+    assert check(fake_python(tmp_path, "3.7.0")) == "ok|3.7.0"
+    old = fake_python(tmp_path, "3.6.9")
+    assert check(old) == "no|%s is 3.6.9: the collectors need Python 3.7 or newer" % old
+    assert check("/nowhere/python3") == "no|/nowhere/python3 is missing or does not start: the collectors need Python 3.7 or newer"
+    # --preview-data says it too, instead of starting collectors that cannot load
+    r = run_bash('python3() { "%s" "$@"; }\nget_collectors() { echo downloaded; }\npreview_data\n' % old)
+    assert r.returncode == 1 and "python3 is 3.6.9" in r.stdout and "downloaded" not in r.stdout
+
+
+def test_the_python_checked_is_the_one_the_services_start():
+    """A newer python3 in /usr/local/bin comes first on PATH, and no service would use it."""
+    s = script()
+    assert set(re.findall(r"ExecStart=(\S*python\S*)", s)) == {"/usr/bin/python3"}
+    body = s.split("\npreflight() {", 1)[1].split("\n}\n", 1)[0]
+    assert re.findall(r"python_check ([^)\s]+)", body) == ["/usr/bin/python3"]
+
+
+def test_collectors_load_with_the_oldest_python_accepted():
+    """Their syntax. (A call that is newer than that version shows only when the tests run with it.)"""
+    oldest = tuple(int(x) for x in re.search(r"sys\.version_info < \((\d+), (\d+)\)", script()).groups())
+    for name in sorted(os.listdir(os.path.join(HERE, "collectors"))):
+        if name.endswith(".py"):
+            with open(os.path.join(HERE, "collectors", name), encoding="utf-8") as f:
+                src = f.read()
+            # 3.7 itself cannot be told to read like an older one: it is the oldest
+            ast.parse(src, name, **({"feature_version": oldest} if sys.version_info >= (3, 8) else {}))
+            # this line came with 3.7: before, Python refuses the whole file
+            assert oldest >= (3, 7) or "from __future__ import annotations" not in src, name

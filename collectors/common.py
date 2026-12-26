@@ -1,4 +1,4 @@
-"""Shared helpers for farsight collectors. Python 3.8+ stdlib only."""
+"""Shared helpers for farsight collectors. Python 3.7+ stdlib only."""
 
 from __future__ import annotations
 
@@ -6,6 +6,10 @@ import json
 import os
 import re
 import tempfile
+
+# Every request to the platform says who asks. Python's own name for it ("Python-urllib/3.x") is refused by
+# proxies that stand in front of a platform (Cloudflare: 403, "error code: 1010"): nothing sent with it arrives.
+USER_AGENT = "kernelis"
 
 _DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*$")
 _UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -35,7 +39,7 @@ class Metrics:
     def __init__(self):
         self._fams = {}  # name -> (help, type, [(labels, value)])
 
-    # first parameter is not called `name`, so `name` works as a label (python 3.6: no "/")
+    # first parameter is not called `name`, so `name` works as a label (python 3.7: no "/")
     def add(self, metric_: str, value, help_: str = "", type_: str = "gauge", **labels) -> None:
         if value is None:
             return

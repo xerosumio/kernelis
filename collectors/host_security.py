@@ -545,9 +545,11 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, proc: str
     shells = state.get("app_shell", {})
     metrics.add("axioryn_app_shell_spawned_total", shells.get("n", 0),
                 "Shells / network tools an app started inside a container (counted once each).", "counter")
-    for r in shells.get("recent", []):
-        metrics.add("axioryn_app_shell_timestamp_seconds", r["t"], "Recent shells / network tools started by an app in a container.",
-                    container=r["container"], process=r["process"], parent=r["parent"], cmd=r["cmd"])
+    # the newest of the same command in the same container: a second line with the same labels is a duplicate
+    newest = {(r["container"], r["process"], r["parent"], r["cmd"]): r["t"] for r in shells.get("recent", [])}
+    for (container, process, parent, cmd), t in newest.items():
+        metrics.add("axioryn_app_shell_timestamp_seconds", t, "Recent shells / network tools started by an app in a container.",
+                    container=container, process=process, parent=parent, cmd=cmd)
     for process, n in sorted(old.items()):
         metrics.add("axioryn_processes_outdated_binary", n, "Processes running a binary an update replaced.",
                     process=process)

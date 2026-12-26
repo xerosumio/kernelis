@@ -151,9 +151,12 @@ def collect(cfg: dict, metrics, state: dict, now: float | None = None, lines=Non
                         user=parts[1], method=parts[2])
         elif parts[0] == "sudo":
             metrics.add("axioryn_sudo_commands_total", n, "sudo commands run.", "counter", user=parts[1])
-    for r in state.get("recent", []):
-        metrics.add("axioryn_ssh_last_login_timestamp_seconds", r["t"],
+    # the newest of the same user, address and method: a second line with the same labels is a duplicate, of
+    # which the older time was kept, and the alert about today's login then had no login to name
+    newest = {(r["user"], r["ip"], r["method"], bool(r.get("new"))): r["t"] for r in state.get("recent", [])}
+    for (user, ip, method, new), t in newest.items():
+        metrics.add("axioryn_ssh_last_login_timestamp_seconds", t,
                     "Recent successful logins (approx. time of detection).",
-                    user=r["user"], source_ip=r["ip"], method=r["method"],
-                    new="1" if r.get("new") else "0")  # this login made the source "new" (security.ssh_new_source)
+                    user=user, source_ip=ip, method=method,
+                    new="1" if new else "0")  # this login made the source "new" (security.ssh_new_source)
     metrics.add("axioryn_ssh_known_sources", len(state.get("known_ips", {})), "Distinct source IPs learned.")

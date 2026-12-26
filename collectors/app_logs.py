@@ -14,6 +14,8 @@ No format to configure: a line is an error when
   journald priority <= 3 (err), or a JSON line's level/severity is error/fatal/... (pino >= 50),
   or the line's own level word (first 80 chars) is ERROR/FATAL/CRIT/PANIC/..., or, with no level
   word at all, it looks like one (FooError / FooException, "panic:", Traceback, Segmentation fault).
+What a visitor sent does not count: a request for /docs/TypeError or /jobs?status=error in an access
+log (plain or JSON), the page it came from, the name of the browser. What the program itself says does.
 Stack traces (indented / "at ..." / "Caused by" lines) stay with the error they belong to.
 
 Small, whatever the log volume:
@@ -54,6 +56,7 @@ import subprocess
 import time
 import urllib.request
 
+from common import USER_AGENT
 from masking import mask  # same rules as mirror's AI redaction (mirror/server/ai/redact.ts)
 
 MAX_READ = 20 * 1024 * 1024  # bytes per source per run
@@ -102,6 +105,47 @@ _PY_FINAL = re.compile(r"^[\w.]+(?:Error|Exception|Warning|Exit|Interrupt|Fault)
 _JSON_LEVEL_KEYS = ("level", "severity", "lvl", "levelname", "log.level", "loglevel")
 _JSON_MSG_KEYS = ("msg", "message", "error", "err", "event", "text")
 
+# What a visitor sent, wherever it stands in a line: it is blanked out (same length: every place in the
+# line stays where it was) before the line is judged. Anybody can put an error's name into an address.
+MAX_JUDGED = 2000  # characters of a line that are looked at
+_METHOD = r"[A-Z][A-Z_-]{2,19}"
+_STR = r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|$)'
+_SENT = r"(?:query|params|args|headers?|cookies?)"  # fields that may hold a list or an object
+_FIELD = (r"(?:[\w.$:-]*(?:ur[il]|path|query[_-]?string|search|user[_-]?agent|referr?er|request(?:[_-]?line)?|%s)|q)" % _SENT)
+# the rest of an address: a quote in it goes on with a letter (q="x"), a closing one does not; a new field ends it
+# ("url=https://...,error=...", "GET /x","error":...)
+_REST = r'(?:[^\s",]|"(?![\s",:;}\])]|$)|,(?![\w.-]+=|"))*'
+_REQUEST = re.compile(r'"%s (?:\S+ HTTP/(?:[\d.]+|<n>)"|(?:/|\*|[a-z][a-z0-9+.-]*://)[^"]*(?:"|$))' % _METHOD)  # "GET /docs/TypeError HTTP/1.1"
+_VISITOR = re.compile("|".join([
+    r'"(?i:%s)"\s*:\s*%s' % (_FIELD, _STR),  # JSON: "uri":"/docs/TypeError"
+    r'"(?i:[\w.$:-]*%s)"\s*:\s*(?:\[[^\[\]]*\]|\{[^{}]*\})' % _SENT,  # "query":{"status":"error"}
+    r'"[\w.$:-]+"\s*:\s*(?:null|""|false|0(?![\d.])|\[\s*\]|\{\s*\})',  # "error":null says there is none
+    r"(?<![\w.$:-])(?i:%s)=(?:%s|%s)" % (_FIELD, _STR, _REST),  # path=/docs/TypeError
+    r"\bParameters: \{.*",  # Rails
+    r"(?<![\w.+-])[A-Za-z][\w+.-]*://" + _REST,  # https://shop.example.com/docs/TypeError
+    r"(?<![\w.-])[\w-]+(?:\.[\w-]+)+(?::\d+)?/" + _REST,  # shop.example.com/docs/TypeError
+    r"(?<![\w./~<>-])/" + _REST,  # /docs/TypeError; no date (2026/12/26)
+]))
+# A line that is a request from its first character on: who asked, when, the request, the answer. Every
+# quoted text in it is the visitor's too (browser, page before). "<n>", "<ip>": the same line as a pattern.
+# Repeats are bounded or start only where a word starts: visitors write a part of the line, and none of
+# them shall be able to make it slow.
+_N = r"(?:\d+|<n>)"
+_WHO = r"(?:[\w<>-]+(?:(?:\.[\w<>-]+)+(?::%s)?|:%s)|(?=\S*:\S*:)[0-9A-Fa-fn<>:.\[\]%%]+|localhost|unix:|<ip>)" % (_N, _N)
+_REQUEST_LINE = re.compile("|".join([
+    # nginx, Apache, Traefik, gunicorn, Django, http.server, werkzeug, PHP-FPM, Rack: the day; Nginx Proxy Manager
+    r"\s{0,40}(?:%s,?\s{1,40}|\|\s{1,40}){0,6}(?:-\s{1,9}(?:\S+\s{1,9})?)?\[?%s/[A-Z][a-z]{2}/%s[ :][^\"\]]{0,60}\]?\s{0,9}"
+    r"(?:\"%s\s|%s\s%s\b|- \S+ \S+ - %s\s)" % (_WHO, _N, _N, _METHOD, _STR, _N, _METHOD),
+    # Envoy, uvicorn, http-server
+    r"\s{0,40}(?:%s\s{1,9})?(?:- )?\"%s (?:/|\*|[a-z][a-z0-9+.-]*://)[^\"]*\"\s{1,9}(?:%s\b|\")" % (_WHO, _METHOD, _N),
+    r"\[GIN\] [^\"|]{0,40}\|[^\"]{0,200}\| *%s +\"" % _METHOD,
+    # uWSGI, php -S
+    r"\[pid: %s\|[^\]]*\] \S+ \([^)]*\) \{[^}]*\} \[[^\]]*\] %s\s" % (_N, _METHOD),
+    r"\[[A-Z][a-z]{2} [A-Z][a-z]{2} {1,2}%s [^\]]*\] %s \[%s\]: %s\s" % (_N, _WHO, _N, _METHOD),
+]))
+_QUOTED = re.compile(_STR)
+_COLOUR = re.compile(r"\x1b\[[\d;]*m")
+
 
 def _json(line: str):
     if not line.startswith("{"):
@@ -134,21 +178,52 @@ def json_is_error(d: dict) -> bool | None:
     return None
 
 
-def is_error(line: str, priority: int | None = None) -> bool:
-    if priority is not None and priority <= 3:
-        return True
-    d = _json(line)
-    if d is not None:
-        r = json_is_error(d)
-        if r is not None:
-            return r
+def _blank(m) -> str:
+    return " " * len(m.group(0))
+
+
+def own_words(line: str) -> str:
+    """What the program itself says: the line without what a visitor sent."""
+    s = _COLOUR.sub(_blank, line[:MAX_JUDGED])
+    request = _REQUEST_LINE.match(strip_prefix(s))
+    s = _REQUEST.sub(_blank, s)
+    if request:
+        s = _QUOTED.sub(_blank, s)
+    return _VISITOR.sub(_blank, s)
+
+
+def _named(line: str, priority: int | None = None) -> str | None:
+    """A line that names an error: the text before that word. None: it names none."""
     head = strip_prefix(line)[:80]
     m = _LEVEL.search(head)
     if m:
-        return m.group(1).lower() in _ERROR_LEVELS
-    if priority is not None and priority == 4:
-        return False  # journald warning without a level word
-    return bool(_LOOKS_BAD.search(line[:2000]))
+        return head[:m.start(1)] if m.group(1).lower() in _ERROR_LEVELS else None
+    if priority == 4:
+        return None  # journald warning without a level word
+    m = _LOOKS_BAD.search(line[:MAX_JUDGED])
+    return line[:m.start()] if m else None
+
+
+def is_error(line: str, priority: int | None = None) -> bool:
+    if priority is not None and priority <= 3:
+        if not _REQUEST_LINE.match(strip_prefix(_COLOUR.sub(_blank, line[:MAX_JUDGED]))):
+            return True
+    else:
+        d = _json(line)
+        r = json_is_error(d) if d is not None else None
+        if r is not None:
+            return r
+        before = _named(line, priority)
+        if before is None:
+            return False
+        if not re.search(r'[/"=]', before):
+            return True  # no address, no quote, no field has begun: these are the program's words
+    return _named(own_words(line), priority) is not None
+
+
+def has_level(line: str) -> bool:
+    d = _json(line)
+    return (d is not None and json_is_error(d) is not None) or bool(_LEVEL.search(strip_prefix(line)[:80]))
 
 
 # ------------------------------------------------------------------ fingerprints (masking: masking.py)
@@ -482,6 +557,8 @@ def journal_entries(st: dict, syslog: list | None = None, backfill: int = 0, aut
                 prio = int(e.get("PRIORITY", 6))
             except ValueError:
                 prio = 6
+            if prio <= 3 and e.get("CONTAINER_NAME") and has_level(str(msg)):
+                prio = None  # Docker marks all a container writes to stderr as err: the line itself knows better
             try:
                 t = int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6 or None
             except ValueError:
@@ -494,8 +571,23 @@ def journal_entries(st: dict, syslog: list | None = None, backfill: int = 0, aut
 
 
 # ------------------------------------------------------------------ collect
+RULES = 2  # raised when a line that was an error is none any more
+
+
+def forget_requests(state: dict) -> None:
+    """Requests an older version counted as errors: gone with the upgrade, not a week later."""
+    if state.get("rules") == RULES:
+        return
+    state["rules"] = RULES
+    for k, c in list(state.get("counts", {}).items()):
+        if _named(c["pattern"]) is not None and _named(own_words(c["pattern"])) is None:
+            del state["counts"][k]
+            state.get("sampled", {}).pop(k, None)
+
+
 class Run:
     def __init__(self, state: dict, now: float):
+        forget_requests(state)
         self.st = state
         self.now = now
         self.counts = state.setdefault("counts", {})  # "app|fp" -> {n, src, pattern, first, last}
@@ -631,7 +723,8 @@ def ship(cfg: dict, state: dict, samples: list, key: str = "pending", stream: st
     body = "\n".join(json.dumps(dict(s, asset_id=asset), ensure_ascii=False) for s in pending).encode("utf-8")
     url = cfg["ship_url"] + ("&" if "?" in cfg["ship_url"] else "?") + "_stream_fields=%s&_msg_field=_msg&_time_field=_time" % stream
     req = urllib.request.Request(url, data=body, method="POST",
-                                 headers={"Content-Type": "application/stream+json", "Authorization": "Bearer " + token})
+                                 headers={"Content-Type": "application/stream+json", "Authorization": "Bearer " + token,
+                                          "User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             r.read()
