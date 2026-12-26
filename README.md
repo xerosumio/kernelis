@@ -5,7 +5,7 @@ It runs on each server you monitor, reads what is happening there, and sends it 
 server. It is open source so you can read exactly what runs on your machines before you install it.
 
 - **Read-only.** It never restarts, reconfigures or patches your apps, and takes no commands: there is no shell and no command channel.
-- **No inbound ports.** Its local ports listen on `127.0.0.1` only (19100, 18429, and 19400 with `--api`). It only sends, over HTTPS.
+- **No inbound ports.** Its local ports listen on `127.0.0.1` only (19100 and 18429). It only sends, over HTTPS.
 - **Secrets are masked on the host**, before a log line leaves the server ([collectors/masking.py](collectors/masking.py)). Masking covers known key and password patterns; a secret an app writes in an unusual format can slip through, so `--no-logs` turns log samples off.
 - **Bounded.** All of its services share one systemd slice: at most 15% of RAM (256 MB to 3 GB) and a
   quarter of the CPUs, enforced by the kernel. If it runs out, the agent slows down, not your apps.
@@ -21,9 +21,9 @@ server. It is open source so you can read exactly what runs on your machines bef
 |---|---|
 | node_exporter (`kernelis-node-exporter`, `127.0.0.1:19100`) | CPU, memory, disk, network, plus the collectors' text files |
 | vmagent (`kernelis-vmagent`, `127.0.0.1:18429`) | Scrapes the local exporters and pushes to Axioryn. While Axioryn is unreachable it buffers on disk (about 1 GB, only with 22 GB or more free), otherwise in memory |
-| collectors (Python 3, standard library only) | The checks below, every minute, every 6 hours or daily |
+| collectors (Python 3.7 or newer, standard library only) | The checks below, every minute, every 6 hours or daily |
 | Trivy client (optional) | Vulnerabilities in app dependencies and container images; the database stays on the Axioryn server |
-| Beyla (off by default, `--api`, `127.0.0.1:19400`) | API statistics through eBPF, for apps with no proxy in front |
+| Traffic counters (off by default, `--app-traffic`) | Two nftables tables named `kernelis_traffic` that count each Docker container's internet traffic apart from the calls between containers. They only count: nothing is blocked, changed or logged. Needs the `nft` command, which the installer does not install; `--no-app-traffic` and `--uninstall` remove the tables |
 
 Third-party binaries are pinned by version and sha256 in [install.sh](install.sh). All units are named
 `kernelis-*` and run in `kernelis.slice`. New installs use `/opt/kernelis`, `/etc/kernelis`,
@@ -39,6 +39,7 @@ Third-party binaries are pinned by version and sha256 in [install.sh](install.sh
 | [connections.py](collectors/connections.py), [connwatch.py](collectors/connwatch.py) | minute / every 2 s | Which program connects to which address and port, and the DNS names of the public addresses it calls, read from DNS answers. Names of addresses the server did not connect to are never sent. Off with `--no-containers` or `--no-security` |
 | [processes.py](collectors/processes.py) | minute | The top 10 process groups by CPU, memory and disk I/O, merged by program name; and restarts of the agent's own services |
 | [docker_containers.py](collectors/docker_containers.py) | minute | Container state, health, restarts, exit code / OOM, CPU, memory, network. GET requests to the local Docker API only; no labels other than the Compose / Coolify project and service |
+| [app_traffic.py](collectors/app_traffic.py) | minute | Only with `--app-traffic`: bytes each Docker container exchanged with the internet and with the proxy in front of it. Reads counters, never packets |
 | [http_access.py](collectors/http_access.py) | minute | Request counts, latency and status per app from the proxy's access log (nginx, Apache, Traefik, Caddy, HAProxy, Envoy). Query strings, bodies, User-Agent and Referer are never kept; ids in paths are replaced |
 | [app_logs.py](collectors/app_logs.py) | minute | Error lines of every app (journald, Docker, open log files), counted by fingerprint; a few masked samples are sent |
 | [local_backup.py](collectors/local_backup.py) | minute | Age and size of the newest local backup file |
@@ -75,7 +76,7 @@ else. `--uninstall` removes only what the installer created (it keeps a manifest
 removed and what it kept. `--no-logs`, `--no-ssh`, `--no-containers`, `--no-http`, `--no-trivy` and
 `--no-auto-update` turn those parts off; `--profile minimal` turns off all but host metrics, packages and
 the security checks. `--plan` shows what a set of options would change. All
-options are listed at the top of [install.sh](install.sh). It needs root, systemd, curl and python3.
+options are listed at the top of [install.sh](install.sh). It needs root, systemd, curl and Python 3.7 or newer at `/usr/bin/python3`.
 
 On an installed server: `sudo kernelis-update` upgrades now, `sudo kernelis-preview` shows what is
 sent, `journalctl -u kernelis-update` shows the upgrade history.
