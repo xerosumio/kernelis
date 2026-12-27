@@ -6,6 +6,10 @@ processes), and the socket -> process map host_security already builds. Only who
 which address and port, counted; and the names the public addresses were looked up by, which
 connwatch.py reads from the DNS answers. Nothing else of the traffic is read.
 
+Which address is whose on this host is read from the sockets and from the addresses each network
+namespace has (/proc/<pid>/net/fib_trie, if_inet6): a connection its other side has already forgotten
+still names the container, not a bare Docker address (a proxy has one in every network it serves).
+
 Counted: connections open now (ESTABLISHED) and those closed within about the last minute (still
 in TIME_WAIT / closing on one side), so short ones (a proxy that opens one connection per request)
 are seen too. Each is one of:
@@ -49,6 +53,7 @@ import time
 from processes import group_name
 
 MAX_ROWS = 50_000
+MAX_FIB = 1_000_000  # characters of a routing table: its addresses are read for no longer (a router has millions of routes)
 TIME_BUDGET = 2.0
 MAX_OUT = 500
 MAX_IN = 200
@@ -129,6 +134,46 @@ def read_tables(nss: dict, parse, proc: str = "/proc", now=time.monotonic) -> tu
     return out, truncated
 
 
+def fib_addresses(lines) -> set:
+    """The IPv4 addresses a namespace has, from its fib_trie: "|-- 172.27.0.2" with "/32 host LOCAL" under it."""
+    out, addr, size = set(), "", 0
+    for line in lines:
+        size += len(line)
+        if size > MAX_FIB:
+            break
+        f = line.split()
+        if len(f) == 2 and f[0] == "|--":
+            addr = f[1]
+        elif f[:3] == ["/32", "host", "LOCAL"]:
+            out.add(addr)
+    return out
+
+
+def inet6_addresses(lines) -> set:
+    """The IPv6 addresses a namespace has, from its if_inet6 (32 hex digits first)."""
+    return {":".join(f[0][i:i + 4] for i in range(0, 32, 4)) for f in (line.split() for line in lines) if f and len(f[0]) == 32}
+
+
+def interface_addresses(nss: dict, proc: str = "/proc", now=time.monotonic) -> dict:
+    """address -> the network namespace that has it. One that several have (rootless containers, Docker in Docker)
+    says nothing and is left out, like loopback and link-local ones."""
+    start, out = now(), {}
+    for ns, info in nss.items():
+        if now() - start > TIME_BUDGET:
+            break
+        found = set()
+        for file, read in (("fib_trie", fib_addresses), ("if_inet6", inet6_addresses)):
+            try:
+                with open(os.path.join(proc, str(info["pid"]), "net", file), encoding="ascii") as f:
+                    found |= read(f)
+            except (OSError, ValueError):
+                continue
+        for a in map(_ip, found):
+            if a is not None and not (a.is_unspecified or a.is_loopback or a.is_link_local or a.is_multicast):
+                out[str(a)] = ns if out.get(str(a), ns) == ns else ""
+    return {a: ns for a, ns in out.items() if ns}
+
+
 def name(p: dict) -> str:
     """"java app.jar", "node server.js", "nginx" (the comm when the program cannot be read)."""
     argv = p.get("argv") or []
@@ -137,10 +182,11 @@ def name(p: dict) -> str:
     return group_name(p["comm"], exe, argv, p.get("app") or "") if exe else p["comm"]
 
 
-def build(procs: list, nss: dict, tables: dict, seen: dict | None = None) -> tuple:
+def build(procs: list, nss: dict, tables: dict, seen: dict | None = None, addresses: dict | None = None) -> tuple:
     """(outbound {key: n}, inbound {key: n}) from the tables of every namespace (see the module doc).
-    `seen`: seen_key -> (process, container) of connections seen open before."""
+    `seen`: seen_key -> (process, container) of connections seen open before. `addresses`: interface_addresses()."""
     seen = seen or {}
+    addresses = addresses or {}
     owner = {}
     for p in procs:
         n = None
@@ -183,8 +229,15 @@ def build(procs: list, nss: dict, tables: dict, seen: dict | None = None) -> tup
             if peer is None or peer.is_unspecified:
                 continue
             here = ns if peer.is_loopback else local_ns.get(str(peer))
+            # an address no socket has now, only an interface: the other side has forgotten the connection
+            quiet = addresses.get(str(peer)) if here is None else None
             if lport in listen.get(ns, {}):
                 server = (listen[ns][lport] or (owner.get(inode, ("",))[0] if not closed else ""), container)
+                if quiet is not None:
+                    known = seen.get(seen_key(quiet, rip, rport, lip, lport)) or talks.get((quiet, lip, lport))
+                    # the host's own, by nobody known: a bridge address, which also stands for callers it forwards
+                    if known or nss[quiet]["container"]:
+                        here, closed = quiet, True  # nobody else counts it, open or not
                 if here is None:
                     add(inbound, (server[0], server[1], lport, str(peer) if _internal(peer) else "internet"))
                 elif closed:
@@ -198,6 +251,8 @@ def build(procs: list, nss: dict, tables: dict, seen: dict | None = None) -> tup
             else:
                 proc_name, cont = owner[inode]
             cont = cont or container
+            if quiet is not None and rport in listen.get(quiet, {}):
+                here = quiet  # without a program on that port it is forwarded somewhere else: the address stays
             if here is not None:
                 key = (proc_name, cont, "local", rport, listen.get(here, {}).get(rport, ""), nss.get(here, {}).get("container", ""))
             else:
@@ -305,7 +360,7 @@ def collect(metrics, procs: list, parse, proc: str = "/proc", state: dict | None
     now = now or time.time()
     nss = namespaces(procs)
     tables, truncated = read_tables(nss, parse, proc)
-    out, inbound = build(procs, nss, tables, remembered(state, watch_file, now))
+    out, inbound = build(procs, nss, tables, remembered(state, watch_file, now), interface_addresses(nss, proc))
     names = peer_names(watch_file, {k[2] for k in out}, now)
     out, inbound, cut = limit(out, inbound, names)
     if state is not None:

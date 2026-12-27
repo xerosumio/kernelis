@@ -321,3 +321,76 @@ def test_host_security_reads_the_configured_connwatch_file(monkeypatch):
         seen.clear()
         host_security.collect(cfg, __import__("common").Metrics(), {})
         assert seen == [want], (cfg, seen)
+
+
+PROXY = "net:[4]"
+QUIET = PROCS + [proc(600, "traefik", PROXY, "cccccccccccc", socks=("40", "41"))]
+
+
+def test_a_connection_the_other_side_has_forgotten_names_its_container():
+    nss = cn.namespaces(QUIET)
+    # the proxy closed long ago (or was read a moment later): only the app still has the connection, from 172.27.0.2
+    tables = {**TABLES, PROXY: [("0.0.0.0", 80, "0.0.0.0", 0, L, "40")],
+              WEB: [TABLES[WEB][0], ("172.27.0.3", 3000, "172.27.0.2", 50000, "06", "0"), ("172.27.0.3", 3000, "172.27.0.2", 50001, E, "21")]}
+    _, before = cn.build(QUIET, nss, tables)
+    assert before[("node", "aaaaaaaaaaaa", 3000, "172.27.0.2")] == 2
+    out, inbound = cn.build(QUIET, nss, tables, {}, {"172.27.0.2": PROXY})
+    assert out[("", "cccccccccccc", "local", 3000, "node", "aaaaaaaaaaaa")] == 2
+    assert not any(k[3] == "172.27.0.2" for k in inbound)
+    # its program too, when it was seen open
+    seen = {cn.seen_key(PROXY, "172.27.0.2", 50000, "172.27.0.3", 3000): ("traefik", "cccccccccccc")}
+    out, _ = cn.build(QUIET, nss, tables, seen, {"172.27.0.2": PROXY})
+    assert out[("traefik", "cccccccccccc", "local", 3000, "node", "aaaaaaaaaaaa")] == 1
+
+
+def test_a_bridge_address_and_a_port_nobody_answers_on_stay_addresses():
+    nss = cn.namespaces(QUIET)
+    tables = {**TABLES, WEB: [
+        TABLES[WEB][0],
+        ("172.27.0.3", 3000, "172.27.0.1", 50000, "06", "0"),    # the bridge: whom it forwards nobody knows
+        ("172.27.0.3", 41000, "172.27.0.9", 5432, E, "22"),      # the database, whose side is not there
+        ("172.27.0.3", 41001, "172.27.0.9", 6000, E, "23"),      # nothing listens on that port there
+    ]}
+    out, inbound = cn.build(QUIET, nss, tables, {}, {"172.27.0.1": HOST, "172.27.0.9": DB})
+    assert inbound[("node", "aaaaaaaaaaaa", 3000, "172.27.0.1")] == 1
+    assert out[("node", "aaaaaaaaaaaa", "local", 5432, "postgres", "bbbbbbbbbbbb")] == 1
+    assert out[("node", "aaaaaaaaaaaa", "172.27.0.9", 6000, "", "")] == 1
+
+
+FIB = """Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     |-- 172.27.0.0
+        /16 link UNICAST
+Local:
+  +-- 0.0.0.0/0 3 0 5
+     +-- 127.0.0.0/8 2 0 2
+        |-- 127.0.0.0
+           /8 host LOCAL
+        |-- 127.0.0.1
+           /32 host LOCAL
+        |-- 127.255.255.255
+           /32 link BROADCAST
+     |-- %s
+        /32 host LOCAL
+     |-- 172.27.255.255
+        /32 link BROADCAST
+"""
+INET6 = """00000000000000000000000000000001 01 80 10 80       lo
+fe800000000000000042acfffe1b0002 02 40 20 80     eth0
+fd00000000000000000000000000000%s 02 40 00 80     eth0
+"""
+
+
+def test_the_addresses_of_every_namespace(tmp_path, monkeypatch):
+    nss = {HOST: {"pid": 1, "container": ""}, WEB: {"pid": 400, "container": "a"}, DB: {"pid": 500, "container": "b"}, PROXY: {"pid": 600, "container": "c"}}
+    for pid, ip, last in ((400, "172.27.0.3", "3"), (500, "10.0.2.100", "5"), (600, "10.0.2.100", "6")):
+        d = tmp_path / str(pid) / "net"
+        d.mkdir(parents=True)
+        (d / "fib_trie").write_text(FIB % ip)
+        (d / "if_inet6").write_text(INET6 % last)
+    # the address two have names neither; a namespace whose files are missing is passed over
+    assert cn.interface_addresses(nss, str(tmp_path)) == {"172.27.0.3": WEB, "fd00::3": WEB, "fd00::5": DB, "fd00::6": PROXY}
+    monkeypatch.setattr(cn, "MAX_FIB", 100)
+    assert cn.fib_addresses((FIB % "172.27.0.3").splitlines(True)) == set()
